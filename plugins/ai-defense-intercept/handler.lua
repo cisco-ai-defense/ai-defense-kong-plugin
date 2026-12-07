@@ -1342,18 +1342,69 @@ local function client_error_payload(conf, status, code, message, decision, phase
   return error_body(code, message, decision, phase, txn, event_id)
 end
 
+-- Produce the client-facing error body. Returns (body, content_type):
+--   * when error_template is set -> (rendered string, error_content_type)
+--   * otherwise                  -> (client_error_payload table, nil) [unchanged]
+-- Rendering substitutes {{placeholder}} tokens and, for JSON content types,
+-- JSON-escapes each interpolated value so untrusted content (categories, etc.)
+-- cannot break the JSON structure. Any failure falls back to the default body,
+-- so a bad template never aborts traffic.
+local function render_client_error(conf, status, code, message, decision, phase, txn, event_id, categories)
+  local template = conf.error_template
+  if not template or template == "" then
+    return client_error_payload(conf, status, code, message, decision, phase, txn, event_id, categories), nil
+  end
+
+  local content_type = conf.error_content_type or "application/json"
+  local is_json = content_type:lower():find("json", 1, true) ~= nil
+
+  local ok, rendered = pcall(function()
+    local function esc(value)
+      value = value == nil and "" or tostring(value)
+      if is_json then
+        local encoded = cjson.encode(value)
+        return encoded and encoded:sub(2, -2) or value
+      end
+      return value
+    end
+
+    local repl = {
+      code = esc(code),
+      message = esc(message),
+      decision = esc(decision),
+      phase = esc(phase),
+      transaction_id = esc(txn),
+      event_id = esc(event_id),
+      categories = esc(categories_header(categories) or ""),
+      status = esc(status),
+    }
+
+    return (template:gsub("{{([%w_]+)}}", function(key) return repl[key] end))
+  end)
+
+  if not ok or type(rendered) ~= "string" then
+    kong.log.warn("AI defense: error_template render failed; using default error body: ", tostring(rendered))
+    return client_error_payload(conf, status, code, message, decision, phase, txn, event_id, categories), nil
+  end
+
+  return rendered, content_type
+end
+
 local function block_request(conf, categories, event_id)
   local txn = conf.propagate_request_id and request_id() or nil
-  return kong.response.exit(conf.block_status,
-    client_error_payload(conf, conf.block_status, "AI_DEFENSE_REQUEST_BLOCKED",
-      "Request blocked by Cisco AI Defense Policy.", "block", "request", txn, event_id, categories),
-    {
-      ["x-ai-defense-decision"] = "block",
-      ["x-ai-defense-phase"] = "request",
-      ["x-ai-defense-categories"] = categories_header(categories),
-      ["x-ai-defense-transaction-id"] = txn,
-      ["x-ai-defense-request-event-id"] = event_id,
-    })
+  local body, content_type = render_client_error(conf, conf.block_status, "AI_DEFENSE_REQUEST_BLOCKED",
+    "Request blocked by Cisco AI Defense Policy.", "block", "request", txn, event_id, categories)
+  local headers = {
+    ["x-ai-defense-decision"] = "block",
+    ["x-ai-defense-phase"] = "request",
+    ["x-ai-defense-categories"] = categories_header(categories),
+    ["x-ai-defense-transaction-id"] = txn,
+    ["x-ai-defense-request-event-id"] = event_id,
+  }
+  if content_type then
+    headers["content-type"] = content_type
+  end
+  return kong.response.exit(conf.block_status, body, headers)
 end
 
 local function fail_request_or_continue(conf, status, message, code)
@@ -1367,14 +1418,17 @@ local function fail_request_or_continue(conf, status, message, code)
     if code == "AI_DEFENSE_PAYLOAD_TOO_LARGE" then
       public_message = "Request body exceeds the configured inspection size limit."
     end
-    return kong.response.exit(status,
-      client_error_payload(conf, status, code or "AI_DEFENSE_REQUEST_UNAVAILABLE",
-        public_message, "error", "request", txn, nil, nil),
-      {
-        ["x-ai-defense-decision"] = "error",
-        ["x-ai-defense-phase"] = "request",
-        ["x-ai-defense-transaction-id"] = txn,
-      })
+    local body, content_type = render_client_error(conf, status, code or "AI_DEFENSE_REQUEST_UNAVAILABLE",
+      public_message, "error", "request", txn, nil, nil)
+    local headers = {
+      ["x-ai-defense-decision"] = "error",
+      ["x-ai-defense-phase"] = "request",
+      ["x-ai-defense-transaction-id"] = txn,
+    }
+    if content_type then
+      headers["content-type"] = content_type
+    end
+    return kong.response.exit(status, body, headers)
   end
 
   record_fail_mode(conf, "request", "open")
@@ -1384,12 +1438,18 @@ end
 
 local function set_blocked_response(conf, code, message, decision, categories, event_id)
   local txn = conf.propagate_request_id and request_id() or nil
-  local body = cjson.encode(client_error_payload(conf, conf.block_status, code, message,
-      decision, "response", txn, event_id, categories))
-      or '{"error":{"code":"' .. code .. '","decision":"' .. decision .. '","phase":"response"}}'
+  local rendered, content_type = render_client_error(conf, conf.block_status, code, message,
+      decision, "response", txn, event_id, categories)
+  local body
+  if type(rendered) == "string" then
+    body = rendered
+  else
+    body = cjson.encode(rendered)
+        or '{"error":{"code":"' .. code .. '","decision":"' .. decision .. '","phase":"response"}}'
+  end
 
   kong.response.set_status(conf.block_status)
-  kong.response.set_header("content-type", "application/json")
+  kong.response.set_header("content-type", content_type or "application/json")
   kong.response.set_header("x-ai-defense-decision", decision)
   kong.response.set_header("x-ai-defense-phase", "response")
   local cats = categories_header(categories)

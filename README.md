@@ -106,6 +106,9 @@ the fail-open / fail-closed path.
 | `timeout` | No | `10000` | Callout timeout (ms), 100–60000. |
 | `fail_closed` | No | `true` | Block traffic when inspection is unavailable. |
 | `block_status` | No | `400` | HTTP status for blocked/errored traffic, 400–599. |
+| `client_error_format` | No | `generic` | Shape of the client-facing error body: `generic` \| `anthropic` \| `openai`. Only the body shape changes; `block_status` and headers are unaffected. |
+| `error_template` | No | — | Fully custom client-facing error body. When set, overrides `client_error_format` (see [Custom error template](#custom-error-template)). |
+| `error_content_type` | No | `application/json` | `Content-Type` returned with a rendered `error_template` (ignored when `error_template` is unset). |
 | `check_request` | No | `true` | Inspect the request. |
 | `check_response` | No | `true` | Inspect the response. |
 | `request_payload_mode` | No | (profile) | `raw_body` \| `inspection_envelope` \| `chat_messages`. |
@@ -164,6 +167,73 @@ AI Defense policy blocks and fail-closed response inspection errors use the conf
 `block_status` (default `400`). Request payload-size errors use `413`; other fail-closed request
 inspection errors use `502`. Use `decision` / `code` — not status alone — to distinguish a policy
 block from an inspection failure.
+
+### Provider-native error shapes
+
+Set `client_error_format` to return the block/error body in a shape a specific client already
+understands, without changing `block_status` or the response headers:
+
+| Value | Body shape |
+| --- | --- |
+| `generic` (default) | `{"error":{code,message,decision,phase,transaction_id,...}}` |
+| `anthropic` | `{"type":"error","error":{"type","message"}}` (Anthropic Messages API) |
+| `openai` | `{"error":{message,type,code}}` (OpenAI-compatible) |
+
+### Custom error template
+
+For full control over the client-facing block/error body — for example to match an internal error
+contract or a gateway's house style — set `error_template`. When present it **overrides**
+`client_error_format`: the string is rendered and returned verbatim with `error_content_type`
+(default `application/json`).
+
+Placeholders use `{{name}}` and are substituted from the current decision. Interpolated values are
+JSON-escaped automatically when `error_content_type` is a JSON type, so free-form text stays valid
+JSON. If rendering fails, the plugin falls back to the default (`client_error_format`) body.
+
+| Placeholder | Value |
+| --- | --- |
+| `{{code}}` | Error code, e.g. `AI_DEFENSE_REQUEST_BLOCKED`. |
+| `{{message}}` | Human-readable message. |
+| `{{decision}}` | `block` or `error`. |
+| `{{phase}}` | `request` or `response`. |
+| `{{transaction_id}}` | Correlation id (matches AI Defense / orchestrator logs). |
+| `{{event_id}}` | AI Defense event id, when available. |
+| `{{categories}}` | Comma-separated triggering rulesets, when available. |
+| `{{status}}` | The HTTP status being returned. |
+
+Example — a flat, branded JSON error:
+
+```yaml
+plugins:
+  - name: ai-defense-intercept
+    config:
+      defense_url: https://<your-tenant>.api.inspect.aidefense.aiteam.cisco.com/api/v1/inspect/chat
+      error_content_type: application/json
+      error_template: >-
+        {"status":"blocked","provider":"cisco-ai-defense",
+        "error_code":"{{code}}","phase":"{{phase}}","decision":"{{decision}}",
+        "message":"{{message}}","transaction_id":"{{transaction_id}}",
+        "event_id":"{{event_id}}","categories":"{{categories}}"}
+```
+
+A blocked request then returns (HTTP `block_status`):
+
+```json
+{
+  "status": "blocked",
+  "provider": "cisco-ai-defense",
+  "error_code": "AI_DEFENSE_REQUEST_BLOCKED",
+  "phase": "request",
+  "decision": "block",
+  "message": "Request blocked by Cisco AI Defense Policy.",
+  "transaction_id": "ebd9623e-...",
+  "event_id": "8dda428f-...",
+  "categories": "SECURITY_VIOLATION,SAFETY_VIOLATION"
+}
+```
+
+`error_template` is not limited to JSON — set `error_content_type` to `text/plain`, `text/html`,
+etc. to return a non-JSON body (placeholders are then substituted without JSON escaping).
 
 ## Install
 
