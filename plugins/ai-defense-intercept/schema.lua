@@ -101,6 +101,26 @@ return {
             },
           },
           {
+            -- Fully custom client-facing error body on block / fail-closed.
+            -- When set, it overrides client_error_format: the string is rendered
+            -- with {{placeholders}} and returned verbatim with error_content_type.
+            -- Supported placeholders: {{code}} {{message}} {{decision}} {{phase}}
+            -- {{transaction_id}} {{event_id}} {{categories}} {{status}}.
+            -- Interpolated values are escaped for JSON when error_content_type is
+            -- a JSON type. A render failure falls back to the default body.
+            error_template = {
+              type = "string",
+            },
+          },
+          {
+            -- Content-Type sent with a rendered error_template (ignored when
+            -- error_template is unset).
+            error_content_type = {
+              type = "string",
+              default = "application/json",
+            },
+          },
+          {
             check_request = {
               type = "boolean",
               default = true,
