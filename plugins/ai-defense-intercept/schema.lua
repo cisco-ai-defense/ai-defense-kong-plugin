@@ -133,6 +133,16 @@ return {
             },
           },
           {
+            -- What a Redact verdict from AI Defense does. "redact" forwards the
+            -- content with AI Defense's masks applied; "block" treats the
+            -- verdict as a Block.
+            redact_action = {
+              type = "string",
+              default = "redact",
+              one_of = { "redact", "block" },
+            },
+          },
+          {
             request_payload_mode = {
               type = "string",
               one_of = { "raw_body", "inspection_envelope", "chat_messages" },

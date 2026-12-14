@@ -61,6 +61,14 @@ Payload modes:
 
 - **`chat_messages`** — extracts `{ "messages": [{ "role", "content" }] }` from OpenAI chat
   completions and Bedrock Converse (request and response shapes), normalizing multipart content.
+  It also reads the Anthropic Messages API: the text of `tool_result` blocks is inspected, and an
+  Anthropic reply (JSON or SSE stream) becomes one assistant message whose `tool_use` blocks are
+  sent as OpenAI-style `tool_calls`. System messages are sent first, because AI Defense does not
+  flag a conversation that ends on a system message. Routes with `check_response` ask the
+  upstream for an uncompressed reply (`accept-encoding: identity`), so it can be inspected.
+  `chat_messages_scope` and `max_message_bytes` limit how much is sent.
+  Streamed replies (Anthropic Messages and OpenAI chat completions) are reassembled first, so AI Defense
+  sees the reply text and tool calls rather than raw event-stream chunks.
 - **`mcp_jsonrpc`** — sends the MCP JSON-RPC message. For **responses**, the plugin merges the
   originating request's `method` and `params` with the response `result`/`error`
   (`{ jsonrpc, id, method, params, result }`), because the AI Defense MCP inspector requires
@@ -78,10 +86,159 @@ via `mcp_bypass_control_methods` and `mcp_control_methods`.
 
 ### Verdict
 
-The decision is driven by the AI Defense `action` field (`Allow` → allowed, `Block` → blocked),
-read from the top level or nested under `result`. A non-2xx response, transport failure, or
+The decision is driven by the AI Defense `action` field (`Allow` → allowed, `Block` → blocked,
+`Redact` → see below), read from the top level or nested under `result`. A non-2xx response, transport failure, or
 unparseable body is treated as an **operational error** (not a content verdict) and routed through
 the fail-open / fail-closed path.
+
+### Redact verdicts
+
+AI Defense returns `Redact` when a privacy policy (PII, PHI, PCI or a custom data profile) is set to
+redact. A Redact verdict is a content decision: it never counts toward the circuit breaker and is never
+turned into a fail-open/fail-closed error.
+
+- `redact_action: block` treats every Redact verdict exactly like Block.
+- `redact_action: redact` (default) forwards the content with AI Defense's masks applied: each detected
+  value is replaced by AI Defense's token, for example `Who is jean@email.com?` becomes
+  `Who is [EMAIL]?`.
+
+**How masks are applied.** AI Defense returns the messages it inspected with values replaced
+(`redacted_content`) and the character positions it detected (`detected_spans`). The plugin checks that
+the masked text is exactly the inspected text with tokens at reported positions, maps each mask back to
+the string it came from in the original body, and rewrites only those JSON strings. Every other byte of
+the body (other fields, message structure, `tool_use` / `tool_result` blocks, thinking blocks and their
+signatures, images) is forwarded as received, and the same input always produces the same output.
+For a message sent as several text parts, AI Defense returns either one masked entry per part or, in
+some AI Defense builds, the parts flattened into one string joined by single spaces (with the detected
+positions still given per part). The plugin accepts both forms and maps each mask back to its part; a
+mask that covers the space between two parts blocks the request.
+
+**Supported today:** `chat_messages` requests (OpenAI chat completions, Anthropic Messages, Bedrock
+Converse): message text and the text inside Anthropic `tool_result` blocks; and `chat_messages` replies
+in JSON (OpenAI chat completions, every choice; Anthropic Messages text blocks; Bedrock Converse text
+parts) and event streams (Anthropic Messages, OpenAI chat completions). A redacted stream keeps its shape: the same events in the same
+order, with only the text deltas that overlap a masked value edited (a value split across several deltas
+is replaced in the first one and removed from the others, which may become empty). `message_start`,
+`message_delta`, tool-use and thinking blocks, signatures, pings and error events pass through unchanged;
+in OpenAI streams only `choices[].delta.content` is edited, and chunk metadata, role deltas, tool-call
+fragments, `finish_reason`, usage chunks and `data: [DONE]` pass through unchanged. Tool calls are never masked: when a reply that contains tool calls needs redacting, AI Defense answers
+Block instead of Redact, even when the detected values are only in the reply text, and the reply is blocked.
+If AI Defense ever returns a Redact verdict whose masked message changes a tool call's name or arguments,
+the plugin blocks (`tool_call_masked`) rather than forward the arguments unmasked. Event streams may end
+lines with CRLF, LF or a lone CR; the line endings are kept.
+Messages shortened by `max_message_bytes` have the inspected start and end masked; the middle, which AI
+Defense never saw, is forwarded as received.
+
+**MCP** (`profile: mcp`): AI Defense returns the whole JSON-RPC message with values masked. For a request
+(for example `tools/call` arguments) the masked message must keep the same `id` and `method` and differ
+only in strings that gained tokens; those strings are written into the original body. For a response
+(`mcp_jsonrpc`), the masked `result` (or `error`) is put back into the server's reply, as plain JSON or as
+an event stream with one message, keeping its framing. Masks AI Defense applied only to the request's
+`params` (sent along for context) do not change the response. When the request itself was redacted, the
+response check carries the masked `params` the server received, not the original values.
+
+**`inspection_envelope`**: the body travels as one string argument of a `tools/call` message. For a
+JSON object or array body, the masked argument must parse and differ from the original only in string
+values that gained tokens (no key, value or type changed or removed); those strings are written into the
+original body. Any other body is replaced by the masked argument when it is the original with substrings
+replaced by tokens. Masks in the arguments the plugin adds (`path`, `method`, `tr_id`, ...) are ignored,
+since they are not forwarded; they must keep their structure.
+
+**Which payload modes apply masks:**
+
+| Payload mode | Redact verdict |
+| --- | --- |
+| `chat_messages` (request and response) | Masks applied in place |
+| `raw_body` request on `profile: mcp` / `mcp_jsonrpc` response | Masks applied (MCP) |
+| `inspection_envelope` (request and response) | Masked body forwarded |
+| `raw_body` on routes that are not `profile: mcp` | Blocked |
+
+For `raw_body` on routes that are not `profile: mcp`, the body goes to AI Defense as-is, and the chat
+inspection endpoint answers with its own normalised message list (role and content only), not the body.
+The plugin has no way to put the masked text back without dropping fields such as `model` or
+`max_tokens`, so a Redact verdict there blocks. Use `chat_messages` for chat-shaped bodies (OpenAI,
+Anthropic, Bedrock), `profile: mcp` for MCP, or `inspection_envelope` for other text bodies; or set
+`redact_action: block` to make the behavior explicit.
+
+**Reply formats.** Masks are applied to OpenAI chat completions (JSON and stream), Anthropic Messages
+(JSON and stream), Bedrock Converse (JSON) and single-message MCP replies. Formats the plugin does not
+parse are inspected as raw text and a Redact verdict on them blocks (unless nothing in them was masked):
+
+- Bedrock streamed replies (`ConverseStream`, `InvokeModelWithResponseStream`) use AWS's binary
+  event-stream format (`application/vnd.amazon.eventstream`); the plugin sends the binary body as text,
+  so they are not meaningfully inspected.
+- The OpenAI Responses API (`output[]`; streamed as `response.output_text.delta` events) is not parsed,
+  streamed or not.
+
+**What is inspected, and therefore masked:**
+
+- Message text (string content and `text` parts) and the text inside Anthropic `tool_result` blocks.
+- Not inspected, passed through unchanged: images, audio, video and documents (Anthropic `image` /
+  `document`, including inside `tool_result`; OpenAI `image_url` / `input_audio` / `file`; Bedrock
+  `image` / `document` / `video`). This includes Anthropic plain-text documents (`source.type: "text"`),
+  whose text is not inspected.
+- A message with no text parts at all is inspected as its JSON-encoded `content` array (base64 data
+  included, clipped to `max_message_bytes`); a Redact verdict that masks it blocks.
+- The Anthropic top-level `system` field is not inspected.
+- `thinking` and `redacted_thinking` blocks in Anthropic replies are not inspected, so they are never
+  masked and pass through unchanged, in JSON and streamed replies. On current Claude models
+  `thinking.display` defaults to `"omitted"`, so these blocks carry no readable text; with
+  `display: "summarized"` they carry a summary that is not inspected. Clients must send thinking blocks
+  back unmodified, so the plugin never edits them.
+
+**MCP replies with several messages.** With MCP's streamable HTTP transport, a server may answer one
+request with an event stream holding several JSON-RPC messages, for example `notifications/progress` or
+`notifications/message` events followed by the result. Such a reply is **not inspected** today: the
+plugin sends its messages to `/inspect/mcp` as a JSON array (each merged with the request's `method` and
+`params`, which also overwrites a notification's own `method`), the endpoint accepts a single message, so
+the call fails and the route's fail mode applies: blocked as unavailable with `fail_closed: true`,
+forwarded **uninspected** with `fail_closed: false`, and counted toward the circuit breaker. A reply with
+one message (plain JSON, or an event stream with one message) is inspected and masked normally.
+
+**Gateway mode.** On routes where Kong forwards to the AI Defense Gateway instead of running this plugin,
+redaction is handled (or not) by the AI Defense Gateway.
+
+**Not supported:** remembering masks across requests (the plugin is stateless; use
+`chat_messages_scope: all` to mask the whole history), restoring original values in replies, and changing
+AI Defense's token format.
+
+**When masks cannot be applied faithfully, the plugin blocks.** The standard block response
+(`AI_DEFENSE_REQUEST_BLOCKED` / `AI_DEFENSE_RESPONSE_BLOCKED`, `block_status`, your error format) is
+returned instead, whatever `fail_closed` says; a Redact verdict never produces a 502 and never forwards
+content AI Defense asked to mask. Each such block is counted in
+`kong_ai_defense_redaction_fallbacks_total{phase, reason}`, with `reason` one of:
+
+| Reason | Meaning |
+| --- | --- |
+| `unsupported_mode` | The payload mode or reply format has no masking path. |
+| `missing_redacted_content` / `invalid_redacted_content` | AI Defense sent no masked content, or content that is not a message list. |
+| `shape_mismatch` | The masked messages do not match what was sent (count, roles, parts). |
+| `alignment_failed` | The masked text is not the sent text with tokens at reported positions (includes a whole message replaced by `REDACTED`). |
+| `unmapped_region` | A mask covers text the plugin added (the truncation marker, a join between two texts). |
+| `unparsed_format` | A mask falls in content the plugin sent as raw or encoded text (a format it does not parse, a message with no text parts). |
+| `structure_mismatch` | A masked MCP message or `inspection_envelope` JSON body differs in more than masked strings (id, method, keys, numbers). |
+| `duplicate_key` | The body (or an event-stream line) is JSON with an object holding the same key twice. Parsers disagree on which occurrence counts, so a mask could miss the value the upstream reads. |
+| `tool_call_masked` | The masked message changes a tool call (name or arguments); tool calls are forwarded as received. |
+| `multi_message` | An MCP response event stream holding more than one message. |
+| `invalid_output` | The rewritten body would not parse. |
+| `internal_error` | Unexpected error while applying the masks. |
+
+**Headers.** On a redacted request the upstream receives `x-ai-defense-request-decision: redact` and
+`x-ai-defense-request-reason`; the client response carries `x-ai-defense-request-decision: redact`,
+`x-ai-defense-request-categories` and `x-ai-defense-request-event-id`. A redacted reply keeps its status
+and content type and carries `x-ai-defense-response-decision: redact`, `x-ai-defense-response-reason`,
+`x-ai-defense-response-categories`, `x-ai-defense-response-event-id` and `x-ai-defense-transaction-id`.
+
+**Multi-turn conversations and `chat_messages_scope`.** With `latest_turn`, only the newest turn is
+inspected, so only the newest turn is masked. Agent clients such as Claude Code never see the masked
+prompt and resend earlier turns as they first sent them, so a value masked on one request reaches the
+upstream on the next. To redact the whole history, use `chat_messages_scope: all` on routes with a
+Redact policy. This matters more on Claude models with preserved thinking (Opus 5.5, Sonnet 5.5,
+Haiku 5.5, Fable 5.1/5.2): a thinking block is bound to the exact earlier messages it was produced with,
+so a turn that was masked on one request and resent unmasked on the next can make the API reject the
+request (400) or reason from outdated thinking. With `all`, earlier turns are masked again identically on
+every request. The plugin logs a warning whenever it masks a request on a `latest_turn` route that left
+earlier turns out.
 
 ### Resilience
 
@@ -111,8 +268,11 @@ the fail-open / fail-closed path.
 | `error_content_type` | No | `application/json` | `Content-Type` returned with a rendered `error_template` (ignored when `error_template` is unset). |
 | `check_request` | No | `true` | Inspect the request. |
 | `check_response` | No | `true` | Inspect the response. |
+| `redact_action` | No | `redact` | What a `Redact` verdict does: `redact` (apply AI Defense's masks) \| `block` (treat as Block). See [Redact verdicts](#redact-verdicts). |
 | `request_payload_mode` | No | (profile) | `raw_body` \| `inspection_envelope` \| `chat_messages`. |
 | `response_payload_mode` | No | (profile) | `raw_body` \| `inspection_envelope` \| `chat_messages` \| `mcp_jsonrpc`. |
+| `chat_messages_scope` | No | `all` | `all` \| `latest_turn`. `chat_messages` requests only: `latest_turn` sends only the messages after the last assistant message (for agent clients that resend the whole conversation). |
+| `max_message_bytes` | No | `0` | `chat_messages` only: longest content sent for one message or tool-call argument; longer text keeps its start and end around a truncation marker. `0` disables the limit. |
 | `ssl_verify` | No | `true` | Verify the AI Defense TLS certificate. |
 | `max_body_bytes` | No | `10485760` (10 MiB) | Maximum request/response bytes inspected. For requests, bounds file-backed body reads; `0` disables the plugin limit. |
 | `max_retries` | No | `1` | Extra retries on transport callout failure, 0–5. |
@@ -251,8 +411,9 @@ immutable). Use the **volume mount** for local development.
 - An `lua_shared_dict` named `ai_defense` for cross-worker circuit-breaker / metrics state
   (`KONG_NGINX_HTTP_LUA_SHARED_DICT="ai_defense 16m"`).
 
-Copy the plugin files (`handler.lua`, `schema.lua`) from
-`plugins/ai-defense-intercept/`.
+Copy the plugin folder `plugins/ai-defense-intercept/` (`handler.lua`, `schema.lua`, `redaction.lua`).
+Since version 0.8.0 the plugin has a third file, `redaction.lua`; Kong fails to load the plugin without
+it, so install the whole folder.
 
 ### Kong Konnect: upload the plugin schema
 
@@ -341,6 +502,8 @@ data:
     # paste plugins/ai-defense-intercept/handler.lua contents here
   schema.lua: |
     # paste plugins/ai-defense-intercept/schema.lua contents here
+  redaction.lua: |
+    # paste plugins/ai-defense-intercept/redaction.lua contents here
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -378,7 +541,7 @@ docker logs <kong-container> 2>&1 | grep -i "ai-defense-intercept"
 curl -s http://localhost:8001/ | grep -o ai-defense-intercept   # Admin API (keep private)
 ```
 
-You should see both `handler.lua` and `schema.lua`.
+You should see `handler.lua`, `schema.lua` and `redaction.lua`.
 
 ## Enable Cisco AI Defense Intercept
 
@@ -500,7 +663,9 @@ verdict (rulesets, scores).
 
 Metrics: when `metrics` is enabled and the bundled `prometheus` plugin is on, `kong_ai_defense_*`
 series appear on Kong's `/metrics` endpoint (decisions, errors, fail-mode, circuit-breaker events,
-retries, callout latency).
+retries, callout latency). `kong_ai_defense_redaction_fallbacks_total{phase, reason}` counts Redact
+verdicts that were blocked because the masks could not be applied; `reason` is a fixed code such as
+`unsupported_mode` or `alignment_failed`.
 
 ## Limitations
 
