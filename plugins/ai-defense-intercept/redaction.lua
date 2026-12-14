@@ -449,8 +449,8 @@ local function locate(json, wanted)
     pos = json:find("[^ \t\r\n]", pos) or (len + 1)
   end
 
-  local function fail(what)
-    error({ json_error = what .. " at byte " .. pos }, 0)
+  local function fail(what, duplicate)
+    error({ json_error = what .. " at byte " .. pos, duplicate = duplicate }, 0)
   end
 
   local function read_string()
@@ -489,6 +489,7 @@ local function locate(json, wanted)
         pos = pos + 1
         return
       end
+      local seen = {}
       while true do
         skip_ws()
         if json:byte(pos) ~= 34 then
@@ -500,6 +501,13 @@ local function locate(json, wanted)
         if type(name) ~= "string" then
           fail("bad object key")
         end
+        -- cjson keeps the last of duplicate keys, other parsers the first: a
+        -- mask written to one occurrence could leave the value the upstream
+        -- reads unmasked, so documents with duplicate keys are refused.
+        if seen[name] then
+          fail("duplicate key", true)
+        end
+        seen[name] = true
         skip_ws()
         if json:byte(pos) ~= 58 then -- :
           fail("expected ':'")
@@ -560,24 +568,32 @@ end
 -- json:  a JSON document
 -- paths: list of paths whose string literal is wanted
 -- Returns { [path_key] = { from, to } } (1-based byte positions of the opening
--- and closing quote), or nil and an error. Duplicate keys resolve to the last
--- occurrence, as cjson does.
+-- and closing quote), or nil, an error and, for an object with a duplicate key,
+-- the reason code "duplicate_key".
 function M.json_string_locations(json, paths)
   local wanted = {}
-  for _, path in ipairs(paths) do
+  for _, path in ipairs(paths or {}) do
     wanted[M.path_key(path)] = true
   end
   local ok, res = pcall(locate, json, wanted)
   if not ok then
-    return nil, type(res) == "table" and res.json_error or tostring(res)
+    local dup = type(res) == "table" and res.duplicate and "duplicate_key" or nil
+    return nil, type(res) == "table" and res.json_error or tostring(res), dup
   end
   return res
+end
+
+-- True when a JSON document has an object with the same key twice.
+function M.has_duplicate_keys(json)
+  local _, _, code = M.json_string_locations(json, {})
+  return code == "duplicate_key"
 end
 
 -- Replace string literals in json.
 -- changes: { { path = {...}, old = <current value>, new = <new value> } }
 -- Each literal must currently decode to `old`; only the changed literals'
--- bytes change. Returns the new document, or nil and a reason.
+-- bytes change. Returns the new document, or nil, a reason and, for a
+-- document with a duplicate key, the code "duplicate_key".
 function M.splice_strings(json, changes)
   if #changes == 0 then
     return json
@@ -586,9 +602,9 @@ function M.splice_strings(json, changes)
   for i, ch in ipairs(changes) do
     paths[i] = ch.path
   end
-  local locations, err = M.json_string_locations(json, paths)
+  local locations, err, code = M.json_string_locations(json, paths)
   if not locations then
-    return nil, err
+    return nil, err, code
   end
 
   local reps = {}
@@ -821,7 +837,10 @@ local function rewrite_origins(raw, origins, new_texts)
       if not prefix then
         return nil, "internal_error"
       end
-      local new_data = M.splice_strings(data, changes)
+      local new_data, _, code = M.splice_strings(data, changes)
+      if code then
+        return nil, code
+      end
       if not new_data or cjson.decode(new_data) == nil then
         return nil, "invalid_output"
       end
@@ -830,9 +849,9 @@ local function rewrite_origins(raw, origins, new_texts)
     return M.sse_join(lines)
   end
 
-  local out = M.splice_strings(raw, json_changes)
+  local out, _, code = M.splice_strings(raw, json_changes)
   if not out then
-    return nil, "internal_error"
+    return nil, code or "internal_error"
   end
   if cjson.decode(out) == nil then
     return nil, "invalid_output"
@@ -874,6 +893,10 @@ local function tool_calls_unchanged(sent, masked)
   return true
 end
 
+-- chat_messages formats whose body is one JSON document. Event streams are
+-- checked line by line when they are rewritten.
+local JSON_FORMATS = { request = true, anthropic_json = true, openai_json = true, bedrock_json = true }
+
 -- raw:  the original request or response body
 -- ctx:  the provenance context from the chat_messages builder
 -- red:  { content = redacted_content, spans = { { msg, part, s, e } } }
@@ -889,6 +912,9 @@ function M.apply_chat(raw, ctx, red)
   end
   if #masked ~= #ctx.messages then
     return nil, "shape_mismatch"
+  end
+  if JSON_FORMATS[ctx.format] and M.has_duplicate_keys(raw) then
+    return nil, "duplicate_key"
   end
 
   local edits_by_origin, total = {}, 0
@@ -1028,9 +1054,9 @@ local function splice_checked(doc, changes)
   if #changes == 0 then
     return doc
   end
-  local out = M.splice_strings(doc, changes)
+  local out, _, code = M.splice_strings(doc, changes)
   if not out then
-    return nil, "internal_error"
+    return nil, code or "internal_error"
   end
   if cjson.decode(out) == nil then
     return nil, "invalid_output"
@@ -1050,6 +1076,9 @@ function M.apply_mcp_message(raw, red)
   local original = cjson.decode(raw or "")
   if type(original) ~= "table" then
     return nil, "unparsed_format"
+  end
+  if M.has_duplicate_keys(raw) then
+    return nil, "duplicate_key"
   end
   if masked.id ~= original.id or masked.method ~= original.method then
     return nil, "structure_mismatch"
@@ -1099,6 +1128,9 @@ function M.apply_mcp_response(raw, red)
     end
   end
 
+  if M.has_duplicate_keys(doc) then
+    return nil, "duplicate_key"
+  end
   if original.id ~= nil and masked.id ~= original.id then
     return nil, "structure_mismatch"
   end
@@ -1180,6 +1212,9 @@ function M.apply_envelope(raw, envelope, field, red)
     return nil, "invalid_output"
   end
   if type(original) == "table" then
+    if M.has_duplicate_keys(raw) then
+      return nil, "duplicate_key"
+    end
     local masked_body = cjson.decode(payload)
     local changes, diff_reason = M.masked_tree_diff(original, masked_body)
     if not changes then

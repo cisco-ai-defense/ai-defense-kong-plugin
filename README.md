@@ -217,6 +217,7 @@ content AI Defense asked to mask. Each such block is counted in
 | `unmapped_region` | A mask covers text the plugin added (the truncation marker, a join between two texts). |
 | `unparsed_format` | A mask falls in content the plugin sent as raw or encoded text (a format it does not parse, a message with no text parts). |
 | `structure_mismatch` | A masked MCP message or `inspection_envelope` JSON body differs in more than masked strings (id, method, keys, numbers). |
+| `duplicate_key` | The body (or an event-stream line) is JSON with an object holding the same key twice. Parsers disagree on which occurrence counts, so a mask could miss the value the upstream reads. |
 | `tool_call_masked` | The masked message changes a tool call (name or arguments); tool calls are forwarded as received. |
 | `multi_message` | An MCP response event stream holding more than one message. |
 | `invalid_output` | The rewritten body would not parse. |
