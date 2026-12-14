@@ -16,9 +16,10 @@
 
 local cjson = require "cjson.safe"
 local http = require "resty.http"
+local redaction = require "kong.plugins.ai-defense-intercept.redaction"
 
 local AiDefenseGuard = {
-  VERSION = "0.7.0",
+  VERSION = "0.8.1",
   PRIORITY = 1000,
 }
 
@@ -196,9 +197,10 @@ local function defense_api_key(conf)
 end
 
 -- The verdict is driven solely by the AI Defense `action` field:
---   "Block" -> blocked, "Allow" -> allowed.
+--   "Block" -> blocked, "Allow" -> allowed, "Redact" -> forward with AI
+--   Defense's masks applied (see redaction_from_body).
 -- The field may appear at the top level or nested under `result`.
--- Returns "allow", "block", or nil when no recognizable action is present.
+-- Returns "allow", "block", "redact", or nil when no recognizable action is present.
 local function action_from_body(body)
   if type(body) ~= "table" then
     return nil
@@ -225,7 +227,61 @@ local function action_from_body(body)
     return "block"
   end
 
+  if action == "redact" then
+    return "redact"
+  end
+
   return nil
+end
+
+-- AI Defense reports span indexes as UInt64Value, which proto3 JSON may
+-- encode as strings ("12"). Accept a non-negative integer in either form.
+local function span_index(value)
+  local n = tonumber(value)
+  if n and n >= 0 and n == math.floor(n) then
+    return n
+  end
+  return nil
+end
+
+-- The redaction data that accompanies a Redact verdict, read from the same
+-- level that carried the action (`result` for MCP, top level for chat):
+--   content: redacted_content, a JSON string (nil when absent)
+--   spans:   detected_spans + detected_pii as { msg, part, s, e } (0-based
+--            character offsets, end exclusive; part nil when not multipart)
+local function redaction_from_body(body)
+  local level = body
+  if type(body) == "table" and type(body.result) == "table"
+      and action_from_body(body.result) ~= nil then
+    level = body.result
+  end
+  if type(level) ~= "table" then
+    return { spans = {} }
+  end
+
+  local spans, seen = {}, {}
+  for _, field in ipairs({ "detected_spans", "detected_pii" }) do
+    if type(level[field]) == "table" then
+      for _, sp in ipairs(level[field]) do
+        if type(sp) == "table" then
+          local msg = span_index(sp.message_index)
+          local s, e = span_index(sp.start_index), span_index(sp.end_index)
+          local part = sp.content_part_index ~= nil and span_index(sp.content_part_index) or nil
+          local part_ok = sp.content_part_index == nil or sp.content_part_index == cjson.null or part ~= nil
+          if msg and s and e and e > s and part_ok then
+            local key = table.concat({ msg, part or "-", s, e }, ":")
+            if not seen[key] then
+              seen[key] = true
+              spans[#spans + 1] = { msg = msg, part = part, s = s, e = e }
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local content = level.redacted_content
+  return { content = type(content) == "string" and content or nil, spans = spans }
 end
 
 local function reason_from_body(body, fallback)
@@ -240,12 +296,21 @@ local function reason_from_body(body, fallback)
     end
   end
 
-  return body.reason
-      or body.message
-      or body.category
-      or body.error
-      or body.action
-      or fallback
+  -- Only strings: a JSON-RPC error answer carries `error` as an object (its
+  -- text is error.message), and a table would reach logs and headers as
+  -- "table: 0x...".
+  local err = body.error
+  if type(err) == "table" then
+    err = err.message
+  end
+  local candidates = { body.reason, body.message, body.category, err, body.action }
+  for i = 1, 5 do -- not ipairs: any of these may be nil
+    local value = candidates[i]
+    if type(value) == "string" and value ~= "" then
+      return value
+    end
+  end
+  return fallback
 end
 
 -- AI Defense's event id (top level for chat, nested under `result` for MCP).
@@ -271,7 +336,7 @@ end
 -- Defense verdict. The exact response shape can vary, so several common layouts
 -- are checked. Returns a de-duplicated list (possibly empty). Used to populate
 -- the x-ai-defense-categories header / logs; never the client body.
-local function collect_violation_categories(body, acc, seen)
+local function collect_violation_categories(body, verdict, acc, seen)
   acc = acc or {}
   seen = seen or {}
 
@@ -310,13 +375,17 @@ local function collect_violation_categories(body, acc, seen)
     end
   end
 
-  -- Pattern C: rules = [{ name/rule_name/ruleset, decision }] (block decisions only)
+  -- Pattern C: rules = [{ name/rule_name/ruleset, decision }] (block decisions;
+  -- on a Redact verdict also the rules decided "redact", so the header names
+  -- what was masked).
   if type(body.rules) == "table" then
     for _, r in ipairs(body.rules) do
       if type(r) == "table" then
         local name = r.name or r.rule_name or r.ruleset
         local decision = r.decision and tostring(r.decision):lower()
-        if name and (decision == "block" or decision == "unsafe") and not seen[name] then
+        local counted = decision == "block" or decision == "unsafe"
+            or (verdict == "redact" and decision == "redact")
+        if name and counted and not seen[name] then
           seen[name] = true
           table.insert(acc, name)
         end
@@ -326,7 +395,7 @@ local function collect_violation_categories(body, acc, seen)
 
   -- Recurse into a nested result wrapper.
   if type(body.result) == "table" then
-    collect_violation_categories(body.result, acc, seen)
+    collect_violation_categories(body.result, verdict, acc, seen)
   end
 
   return acc
@@ -397,6 +466,10 @@ local function ensure_metrics(conf)
         "ai_defense_circuit_events_total",
         "AI Defense circuit breaker events",
         { "event" }),
+      redaction_fallbacks = prometheus:counter(
+        "ai_defense_redaction_fallbacks_total",
+        "Redact verdicts that could not be applied and were blocked instead",
+        { "phase", "reason" }),
       retries = prometheus:counter(
         "ai_defense_callout_retries_total",
         "AI Defense inspection callout retries",
@@ -444,6 +517,13 @@ local function record_circuit(conf, event)
   local m = ensure_metrics(conf)
   if m and m.circuit then
     m.circuit:inc(1, { event })
+  end
+end
+
+local function record_redaction_fallback(conf, phase, reason)
+  local m = ensure_metrics(conf)
+  if m and m.redaction_fallbacks then
+    m.redaction_fallbacks:inc(1, { phase, reason })
   end
 end
 
@@ -647,7 +727,7 @@ local function call_defense(conf, body, phase)
   local parsed_body = cjson.decode(res.body or "")
   local action = action_from_body(parsed_body)
   local reason = reason_from_body(parsed_body, "no explicit action from AI defense")
-  local categories = collect_violation_categories(parsed_body)
+  local categories = collect_violation_categories(parsed_body, action)
   local event_id = event_id_from_body(parsed_body)
 
   kong.log.info(
@@ -660,14 +740,19 @@ local function call_defense(conf, body, phase)
     " reason=", sanitize_header_value(reason)
   )
 
-  if action == "allow" then
+  if action then
+    -- A Redact verdict is a content decision like Allow and Block, never an
+    -- operational error, so it also resets the circuit breaker.
     circuit_record_success(conf)
-    return { allowed = true, reason = reason, status = res.status, categories = categories, event_id = event_id }
-  end
-
-  if action == "block" then
-    circuit_record_success(conf)
-    return { allowed = false, reason = reason, status = res.status, categories = categories, event_id = event_id }
+    return {
+      verdict = action,
+      allowed = action == "allow",
+      reason = reason,
+      status = res.status,
+      categories = categories,
+      event_id = event_id,
+      redaction = action == "redact" and redaction_from_body(parsed_body) or nil,
+    }
   end
 
   -- 2xx but no usable verdict: the service is reachable but not returning a
@@ -701,19 +786,63 @@ local function inspection_envelope(raw_body, name, payload_field, extra_argument
   })
 end
 
--- Append the text of an Anthropic tool_result block. Its content is either a
--- string or an array of { type = "text", text = ... } parts.
-local function append_tool_result(parts, item)
+-- Provenance. Every text the chat builders send to AI Defense is also recorded
+-- as segments (see redaction.lua): which original string each byte came from,
+-- and where that string sits in the raw body (a JSON path, or a JSON path in
+-- one data: line of an event stream). A Redact verdict is applied through this
+-- record. Recording never changes what is sent.
+local function new_track()
+  return { origins = {} }
+end
+
+local function json_loc(path)
+  return { kind = "json", path = path }
+end
+
+local function extend_path(path, ...)
+  local out = {}
+  for i, v in ipairs(path) do
+    out[i] = v
+  end
+  for i = 1, select("#", ...) do
+    out[#out + 1] = (select(i, ...))
+  end
+  return out
+end
+
+-- Register an original string and return segments covering it. Without a
+-- track the segments are left unmapped.
+local function origin_segs(track, text, loc)
+  if type(text) ~= "string" or text == "" then
+    return {}
+  end
+  if not track then
+    return redaction.seg_literal(text)
+  end
+  local id = #track.origins + 1
+  track.origins[id] = { text = text, loc = loc }
+  return redaction.seg_origin(id, text)
+end
+
+-- The texts of an Anthropic tool_result block, in order. Its content is
+-- either a string or an array of { type = "text", text = ... } parts.
+-- Returns { { text, segs } } for non-empty texts; `base` is the block's path.
+local function tool_result_texts(item, base, track)
+  local out = {}
   local inner = item.content
   if type(inner) == "string" and inner ~= "" then
-    table.insert(parts, inner)
+    out[#out + 1] = { text = inner, segs = origin_segs(track, inner, json_loc(extend_path(base, "content"))) }
   elseif type(inner) == "table" then
-    for _, sub in ipairs(inner) do
+    for k, sub in ipairs(inner) do
       if type(sub) == "table" and type(sub.text) == "string" and sub.text ~= "" then
-        table.insert(parts, sub.text)
+        out[#out + 1] = {
+          text = sub.text,
+          segs = origin_segs(track, sub.text, json_loc(extend_path(base, "content", k, "text"))),
+        }
       end
     end
   end
+  return out
 end
 
 -- Normalize a message "content" into a plain string. Handles:
@@ -721,69 +850,50 @@ end
 --   * Bedrock Converse / OpenAI / Anthropic multipart arrays: [{ text = "..." }, ...]
 --   * Anthropic tool_result parts, whose text is nested one level down. This is
 --     where tool output lands, file contents included, so it must be inspected.
--- Returns nil when no textual content can be extracted.
-local function normalize_content(content)
+-- Returns nil when no textual content can be extracted. Also returns the
+-- string's segments (`base` is the content's path); text parts are joined
+-- with "\n", and encoded content (no text parts) is unmapped.
+local function normalize_content_tracked(content, base, track)
   if type(content) == "string" then
-    return content
+    return content, origin_segs(track, content, json_loc(base))
   end
 
   if type(content) == "table" then
-    local parts = {}
-    for _, item in ipairs(content) do
+    local pieces = {}
+    for j, item in ipairs(content) do
       if type(item) == "table" and type(item.text) == "string" and item.text ~= "" then
-        table.insert(parts, item.text)
+        pieces[#pieces + 1] = origin_segs(track, item.text, json_loc(extend_path(base, j, "text")))
       elseif type(item) == "table" and item.type == "tool_result" then
-        append_tool_result(parts, item)
+        for _, t in ipairs(tool_result_texts(item, extend_path(base, j), track)) do
+          pieces[#pieces + 1] = t.segs
+        end
       end
     end
 
-    if #parts > 0 then
-      return table.concat(parts, "\n")
+    if #pieces > 0 then
+      local segs = redaction.seg_join(pieces, "\n")
+      return redaction.seg_text(segs), segs
     end
 
     local ok, encoded = pcall(cjson.encode, content)
-    if ok then
-      return encoded
+    if ok and encoded then
+      return encoded, redaction.seg_literal(encoded)
     end
   end
 
-  return nil
+  return nil, {}
 end
 
--- A UTF-8 continuation byte (10xxxxxx) never starts a character, so a cut
--- placed on one would split a character and send AI Defense invalid UTF-8.
-local function is_continuation(text, pos)
-  local b = text:byte(pos)
-  return b ~= nil and b >= 0x80 and b < 0xC0
+local function normalize_content(content)
+  return (normalize_content_tracked(content, {}, nil))
 end
 
 -- Keep the start and end of text within max_bytes. Both ends are kept because
 -- an injection can sit at either: a pasted document's first line, or a
--- request appended after a long tool output.
-local TRUNCATION_MARKER = "\n[... truncated for inspection ...]\n"
-
-local function clip(text, max_bytes)
-  if type(text) ~= "string" or not max_bytes or max_bytes <= 0 or #text <= max_bytes then
-    return text
-  end
-
-  local keep = max_bytes - #TRUNCATION_MARKER
-  if keep < 2 then
-    keep = max_bytes
-  end
-
-  local head_end = math.floor(keep / 2)
-  while head_end > 0 and is_continuation(text, head_end + 1) do
-    head_end = head_end - 1
-  end
-
-  local tail_start = #text - (keep - head_end) + 1
-  while tail_start <= #text and is_continuation(text, tail_start) do
-    tail_start = tail_start + 1
-  end
-
-  return text:sub(1, head_end) .. TRUNCATION_MARKER .. text:sub(tail_start)
-end
+-- request appended after a long tool output. A cut never splits a UTF-8
+-- character (AI Defense would receive invalid UTF-8). The cut points live in
+-- redaction.clip_bounds so redaction can map positions back through them.
+local clip = redaction.clip
 
 -- Structured request content for AI Defense. Returns a plain string for string
 -- content, or a typed parts array [{type="text",text=...}] for a multipart
@@ -793,12 +903,17 @@ end
 -- inspected is identical to normalize_content (message text + tool_result
 -- text), clipped per part. Falls back to normalize_content's behaviour (encoded
 -- content) when there is no discrete text, so coverage is unchanged.
-local function structured_content(content, max_bytes)
+--
+-- Also returns the message kind ("string", "parts" or "fallback") and one
+-- unit { sent, segs } per string or part sent. `base` is the content's path.
+local function structured_content_tracked(content, max_bytes, base, track)
   if type(content) == "string" then
     if content == "" then
       return nil
     end
-    return clip(content, max_bytes)
+    local segs = redaction.seg_clip(origin_segs(track, content, json_loc(base)), max_bytes)
+    local sent = redaction.seg_text(segs)
+    return sent, "string", { { sent = sent, segs = segs } }
   end
 
   if type(content) ~= "table" then
@@ -808,17 +923,16 @@ local function structured_content(content, max_bytes)
   -- Collect the inspected text blocks in order (message text + tool_result
   -- text) - the same set normalize_content would gather.
   local texts = {}
-  for _, item in ipairs(content) do
+  for j, item in ipairs(content) do
     if type(item) == "table" then
       if type(item.text) == "string" and item.text ~= "" then
-        texts[#texts + 1] = item.text
+        texts[#texts + 1] = {
+          text = item.text,
+          segs = origin_segs(track, item.text, json_loc(extend_path(base, j, "text"))),
+        }
       elseif item.type == "tool_result" then
-        local tr = {}
-        append_tool_result(tr, item)
-        for _, txt in ipairs(tr) do
-          if txt ~= "" then
-            texts[#texts + 1] = txt
-          end
+        for _, t in ipairs(tool_result_texts(item, extend_path(base, j), track)) do
+          texts[#texts + 1] = t
         end
       end
     end
@@ -829,7 +943,8 @@ local function structured_content(content, max_bytes)
     -- normalize_content's fallback so inspection coverage does not change.
     local normalized = normalize_content(content)
     if type(normalized) == "string" and normalized ~= "" then
-      return clip(normalized, max_bytes)
+      local sent = clip(normalized, max_bytes)
+      return sent, "fallback", { { sent = sent, segs = redaction.seg_literal(sent) } }
     end
     return nil
   end
@@ -842,7 +957,7 @@ local function structured_content(content, max_bytes)
   -- uninspected). Account for the "\n" joins used when the parts are combined.
   local total = 0
   for i, t in ipairs(texts) do
-    total = total + #t
+    total = total + #t.text
     if i > 1 then
       total = total + 1
     end
@@ -853,16 +968,27 @@ local function structured_content(content, max_bytes)
     -- injection at either end survives) and send it as one structured text
     -- part. Discreteness is dropped only when the message would otherwise blow
     -- the inspect limit.
-    return { { type = "text", text = clip(table.concat(texts, "\n"), max_bytes) } }
+    local pieces = {}
+    for i, t in ipairs(texts) do
+      pieces[i] = t.segs
+    end
+    local segs = redaction.seg_clip(redaction.seg_join(pieces, "\n"), max_bytes)
+    local sent = redaction.seg_text(segs)
+    return { { type = "text", text = sent } }, "parts", { { sent = sent, segs = segs } }
   end
 
   -- Within budget: keep each block as a discrete part so a later injection is
   -- not diluted by an earlier benign part.
-  local parts = {}
-  for _, t in ipairs(texts) do
-    parts[#parts + 1] = { type = "text", text = t }
+  local parts, units = {}, {}
+  for i, t in ipairs(texts) do
+    parts[i] = { type = "text", text = t.text }
+    units[i] = { sent = t.text, segs = t.segs }
   end
-  return parts
+  return parts, "parts", units
+end
+
+local function structured_content(content, max_bytes)
+  return (structured_content_tracked(content, max_bytes, {}, nil))
 end
 
 -- Tool calls go to AI Defense as OpenAI-style tool_calls, not as text. The
@@ -892,12 +1018,15 @@ end
 -- The assistant message AI Defense should see for an Anthropic reply: text
 -- blocks as content, tool_use blocks as tool_calls. Thinking blocks are left
 -- out; they are not output the user or a tool acts on.
-local function anthropic_assistant_message(content, max_bytes)
-  local texts, calls = {}, {}
-  for _, block in ipairs(content) do
+-- block_segs[b], when given, holds the segments of content[b]'s text. Also
+-- returns the content's unit { sent, segs }.
+local function anthropic_assistant_message(content, max_bytes, block_segs)
+  local texts, pieces, calls = {}, {}, {}
+  for b, block in ipairs(content) do
     if type(block) == "table" then
       if block.type == "text" and type(block.text) == "string" and block.text ~= "" then
         table.insert(texts, block.text)
+        table.insert(pieces, block_segs and block_segs[b] or redaction.seg_literal(block.text))
       elseif block.type == "tool_use" then
         table.insert(calls, tool_call(block.id, block.name, block.input, max_bytes))
       end
@@ -912,32 +1041,42 @@ local function anthropic_assistant_message(content, max_bytes)
   if #calls > 0 then
     message.tool_calls = calls
   end
-  return message
+  local segs = redaction.seg_clip(redaction.seg_join(pieces, "\n"), max_bytes)
+  return message, { sent = message.content, segs = segs }
 end
 
 -- Reassemble a streamed Anthropic reply (text/event-stream) into the same
 -- content blocks a non-streaming reply carries. Blocks arrive one at a time,
 -- keyed by index: text as text_delta fragments, tool input as partial JSON
 -- that is only parseable once the block is complete.
-local function anthropic_sse_content(raw_body)
+-- Also returns block_segs: for each text block in the result, the segments of
+-- its fragments (content_block_start text, then each text_delta), located by
+-- line number and JSON path.
+local function anthropic_sse_content(raw_body, track)
   if type(raw_body) ~= "string" or not raw_body:find("message_start", 1, true) then
     return nil
   end
 
   local blocks, order = {}, {}
-  for line in raw_body:gmatch("[^\r\n]+") do
-    local data = line:match("^data:%s*(.+)$")
-    local event = data and cjson.decode(data)
+  for li, line in ipairs(redaction.sse_lines(raw_body)) do
+    local _, data = redaction.sse_data(line.text)
+    local event = data and data:find("%S") and cjson.decode(data)
     if type(event) == "table" and event.index ~= nil then
       local idx = event.index
       if event.type == "content_block_start" and type(event.content_block) == "table" then
         local cb = event.content_block
-        blocks[idx] = { type = cb.type, id = cb.id, name = cb.name, text = { cb.text or "" }, json = {} }
+        blocks[idx] = { type = cb.type, id = cb.id, name = cb.name, text = { cb.text or "" }, json = {}, segs = {} }
+        if type(cb.text) == "string" then
+          blocks[idx].segs[1] = origin_segs(track, cb.text,
+            { kind = "sse", line = li, path = { "content_block", "text" } })
+        end
         table.insert(order, idx)
       elseif event.type == "content_block_delta" and blocks[idx] and type(event.delta) == "table" then
         local delta = event.delta
         if delta.type == "text_delta" and type(delta.text) == "string" then
           table.insert(blocks[idx].text, delta.text)
+          table.insert(blocks[idx].segs, origin_segs(track, delta.text,
+            { kind = "sse", line = li, path = { "delta", "text" } }))
         elseif delta.type == "input_json_delta" and type(delta.partial_json) == "string" then
           table.insert(blocks[idx].json, delta.partial_json)
         end
@@ -945,18 +1084,102 @@ local function anthropic_sse_content(raw_body)
     end
   end
 
-  local content = {}
+  local content, block_segs = {}, {}
   for _, idx in ipairs(order) do
     local b = blocks[idx]
     if b.type == "text" then
       table.insert(content, { type = "text", text = table.concat(b.text) })
+      block_segs[#content] = redaction.seg_concat(b.segs)
     elseif b.type == "tool_use" then
       local raw_input = table.concat(b.json)
       local input = raw_input ~= "" and cjson.decode(raw_input) or {}
       table.insert(content, { type = "tool_use", id = b.id, name = b.name, input = input or raw_input })
     end
   end
-  return content
+  return content, block_segs
+end
+
+-- Reassemble a streamed OpenAI chat completion (data: chunks with
+-- choices[].delta) into one reply per choice: content fragments joined into
+-- the text, tool_calls fragments joined per tool index. Returns nil when no
+-- chunk carries a choices array. Each choice: { text, segs, tools = { { id,
+-- name, arguments } } }, in ascending choice index; segs locate every content
+-- fragment by line number and JSON path.
+local function openai_sse_content(raw_body, track)
+  if type(raw_body) ~= "string" then
+    return nil
+  end
+
+  local choices, order, seen = {}, {}, false
+  for li, line in ipairs(redaction.sse_lines(raw_body)) do
+    local _, data = redaction.sse_data(line.text)
+    local chunk = data and data:find("%S") and cjson.decode(data)
+    if type(chunk) == "table" and type(chunk.choices) == "table" then
+      seen = true
+      for c, choice in ipairs(chunk.choices) do
+        if type(choice) == "table" then
+          local idx = tonumber(choice.index) or (c - 1)
+          local st = choices[idx]
+          if not st then
+            st = { texts = {}, segs = {}, tools = {}, tool_order = {} }
+            choices[idx] = st
+            order[#order + 1] = idx
+          end
+          local delta = choice.delta
+          if type(delta) == "table" then
+            if type(delta.content) == "string" and delta.content ~= "" then
+              st.texts[#st.texts + 1] = delta.content
+              st.segs[#st.segs + 1] = origin_segs(track, delta.content,
+                { kind = "sse", line = li, path = { "choices", c, "delta", "content" } })
+            end
+            if type(delta.tool_calls) == "table" then
+              for t, tc in ipairs(delta.tool_calls) do
+                if type(tc) == "table" then
+                  local ti = tonumber(tc.index) or (t - 1)
+                  local tool = st.tools[ti]
+                  if not tool then
+                    tool = { name = {}, args = {} }
+                    st.tools[ti] = tool
+                    st.tool_order[#st.tool_order + 1] = ti
+                  end
+                  if not tool.id and type(tc.id) == "string" and tc.id ~= "" then
+                    tool.id = tc.id
+                  end
+                  local fn = tc["function"]
+                  if type(fn) == "table" then
+                    if type(fn.name) == "string" then
+                      tool.name[#tool.name + 1] = fn.name
+                    end
+                    if type(fn.arguments) == "string" then
+                      tool.args[#tool.args + 1] = fn.arguments
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if not seen then
+    return nil
+  end
+
+  table.sort(order)
+  local out = {}
+  for _, idx in ipairs(order) do
+    local st = choices[idx]
+    table.sort(st.tool_order)
+    local tools = {}
+    for _, ti in ipairs(st.tool_order) do
+      local tool = st.tools[ti]
+      tools[#tools + 1] = { id = tool.id, name = table.concat(tool.name), arguments = table.concat(tool.args) }
+    end
+    out[#out + 1] = { text = table.concat(st.texts), segs = redaction.seg_concat(st.segs), tools = tools }
+  end
+  return out
 end
 
 -- Index of the first message in the latest turn: everything after the last
@@ -972,20 +1195,62 @@ local function latest_turn_start(messages)
   return 1
 end
 
+-- Builds the chat_messages inspection payload. Returns the encoded payload and
+-- its provenance context:
+--   { format, origins, messages = { { role, kind, units, source_index } } (in
+--     payload order), scope_first, scope_excluded }
 local function chat_messages_body(raw_body, default_role, opts)
   opts = opts or {}
   local max_bytes = opts.max_message_bytes or 0
   local decoded = cjson.decode(raw_body or "")
-  local messages = {}
+  local messages, meta = {}, {}
+  local track = new_track()
+  local ctx = { origins = track.origins, messages = meta, scope_first = 1, scope_excluded = false }
+
+  local function single(format, message, unit)
+    ctx.format = format
+    meta[1] = { role = message.role, kind = "string", units = { unit }, source_index = 1 }
+    return cjson.encode({ messages = { message } }), ctx
+  end
 
   -- Streamed Anthropic reply: not JSON, so it is recognised before decoding
   -- matters. Without this the whole event stream would be inspected as one
   -- blob of JSON fragments, with the text split across token-sized deltas.
   if decoded == nil then
-    local content = anthropic_sse_content(raw_body)
-    local message = content and anthropic_assistant_message(content, max_bytes)
+    local content, block_segs = anthropic_sse_content(raw_body, track)
+    local message, unit
+    if content then
+      message, unit = anthropic_assistant_message(content, max_bytes, block_segs)
+    end
     if message then
-      return cjson.encode({ messages = { message } })
+      return single("anthropic_sse", message, unit)
+    end
+
+    -- Streamed OpenAI reply: inspected as the reply it carries (text and tool
+    -- calls per choice), the same shape as a non-streamed one, instead of as
+    -- raw chunks where values split across fragments go unseen.
+    local choices = openai_sse_content(raw_body, track)
+    for c, choice in ipairs(choices or {}) do
+      local calls = {}
+      for _, tool in ipairs(choice.tools) do
+        local input = cjson.decode(tool.arguments)
+        calls[#calls + 1] = tool_call(tool.id, tool.name ~= "" and tool.name or nil,
+          type(input) == "table" and input or tool.arguments, max_bytes)
+      end
+      if choice.text ~= "" or #calls > 0 then
+        local sent = clip(choice.text, max_bytes)
+        local m = { role = "assistant", content = sent }
+        if #calls > 0 then
+          m.tool_calls = calls
+        end
+        table.insert(messages, m)
+        table.insert(meta, { role = "assistant", kind = "string",
+          units = { { sent = sent, segs = redaction.seg_clip(choice.segs, max_bytes) } }, source_index = c })
+      end
+    end
+    if #messages > 0 then
+      ctx.format = "openai_sse"
+      return cjson.encode({ messages = messages }), ctx
     end
   end
 
@@ -997,6 +1262,8 @@ local function chat_messages_body(raw_body, default_role, opts)
     if opts.scope == "latest_turn" then
       first = latest_turn_start(decoded.messages)
     end
+    ctx.scope_first = first
+    ctx.scope_excluded = first > 1
 
     for i = first, #decoded.messages do
       local message = decoded.messages[i]
@@ -1005,12 +1272,12 @@ local function chat_messages_body(raw_body, default_role, opts)
         -- one string), so an injection in a later part is not diluted by an
         -- earlier benign part. Same inspected text set as before, clipped per
         -- part; plain-string content and the no-text fallback are unchanged.
-        local content = structured_content(message.content, max_bytes)
+        local content, kind, units = structured_content_tracked(message.content, max_bytes,
+          { "messages", i, "content" }, track)
         if content ~= nil then
-          table.insert(messages, {
-            role = message.role or default_role or "user",
-            content = content,
-          })
+          local role = message.role or default_role or "user"
+          table.insert(messages, { role = role, content = content })
+          table.insert(meta, { role = role, kind = kind, units = units, source_index = i })
         end
       end
     end
@@ -1021,37 +1288,54 @@ local function chat_messages_body(raw_body, default_role, opts)
       -- when the user message before it is a plain prompt injection, so a
       -- client could otherwise evade inspection by appending one. Claude Code
       -- does exactly that on every request, with its environment context.
-      local ordered = {}
-      for _, m in ipairs(messages) do
-        if m.role == "system" then table.insert(ordered, m) end
+      local ordered, ordered_meta = {}, {}
+      for pass = 1, 2 do
+        for i, m in ipairs(messages) do
+          if (pass == 1) == (m.role == "system") then
+            table.insert(ordered, m)
+            table.insert(ordered_meta, meta[i])
+          end
+        end
       end
-      for _, m in ipairs(messages) do
-        if m.role ~= "system" then table.insert(ordered, m) end
-      end
-      return cjson.encode({ messages = ordered })
+      ctx.format = "request"
+      ctx.messages = ordered_meta
+      return cjson.encode({ messages = ordered }), ctx
     end
   end
 
   -- Anthropic Messages response shape: top-level content[] of text and
   -- tool_use blocks.
   if type(decoded) == "table" and decoded.type == "message" and type(decoded.content) == "table" then
-    local message = anthropic_assistant_message(decoded.content, max_bytes)
+    local block_segs = {}
+    for b, block in ipairs(decoded.content) do
+      if type(block) == "table" and block.type == "text" and type(block.text) == "string" then
+        block_segs[b] = origin_segs(track, block.text, json_loc({ "content", b, "text" }))
+      end
+    end
+    local message, unit = anthropic_assistant_message(decoded.content, max_bytes, block_segs)
     if message then
-      return cjson.encode({ messages = { message } })
+      return single("anthropic_json", message, unit)
     end
   end
 
   -- OpenAI response shape: choices[].message.content
   if type(decoded) == "table" and type(decoded.choices) == "table" then
-    for _, choice in ipairs(decoded.choices) do
+    for c, choice in ipairs(decoded.choices) do
       local message = type(choice) == "table" and choice.message or nil
-      local content = type(message) == "table" and normalize_content(message.content) or nil
-      if type(content) == "string" and content ~= "" then
-        table.insert(messages, {
-          role = (type(message) == "table" and message.role) or default_role or "assistant",
-          content = clip(content, max_bytes),
-        })
+      local content, segs
+      if type(message) == "table" then
+        content, segs = normalize_content_tracked(message.content, { "choices", c, "message", "content" }, track)
       end
+      if type(content) == "string" and content ~= "" then
+        local role = message.role or default_role or "assistant"
+        local sent = clip(content, max_bytes)
+        table.insert(messages, { role = role, content = sent })
+        table.insert(meta, { role = role, kind = "string",
+          units = { { sent = sent, segs = redaction.seg_clip(segs, max_bytes) } }, source_index = c })
+      end
+    end
+    if #messages > 0 then
+      ctx.format = "openai_json"
     end
   end
 
@@ -1061,23 +1345,27 @@ local function chat_messages_body(raw_body, default_role, opts)
       and type(decoded.output) == "table"
       and type(decoded.output.message) == "table" then
     local message = decoded.output.message
-    local content = normalize_content(message.content)
+    local content, segs = normalize_content_tracked(message.content, { "output", "message", "content" }, track)
     if type(content) == "string" and content ~= "" then
-      table.insert(messages, {
-        role = message.role or default_role or "assistant",
-        content = clip(content, max_bytes),
-      })
+      local role = message.role or default_role or "assistant"
+      local sent = clip(content, max_bytes)
+      table.insert(messages, { role = role, content = sent })
+      table.insert(meta, { role = role, kind = "string",
+        units = { { sent = sent, segs = redaction.seg_clip(segs, max_bytes) } }, source_index = 1 })
+      ctx.format = "bedrock_json"
     end
   end
 
   if #messages == 0 then
-    table.insert(messages, {
-      role = default_role or "assistant",
-      content = clip(raw_body or "", max_bytes),
-    })
+    local role = default_role or "assistant"
+    local sent = clip(raw_body or "", max_bytes)
+    table.insert(messages, { role = role, content = sent })
+    meta[1] = { role = role, kind = "fallback", units = { { sent = sent, segs = redaction.seg_literal(sent) } },
+      source_index = 1 }
+    ctx.format = "fallback"
   end
 
-  return cjson.encode({ messages = messages })
+  return cjson.encode({ messages = messages }), ctx
 end
 
 local function looks_like_json(value)
@@ -1214,52 +1502,60 @@ local function mcp_control_method(conf, raw_body)
   return nil
 end
 
+-- The inspection payload for a request or response body, plus a context
+-- describing it ({ mode = <payload mode>, ... }) for applying a Redact verdict.
 local function request_inspection_body(conf, raw_body)
   local payload_mode = resolve_payload_mode(conf, "request")
   if payload_mode == "chat_messages" then
-    return chat_messages_body(raw_body, "user", {
+    local body, ctx = chat_messages_body(raw_body, "user", {
       scope = conf.chat_messages_scope,
       max_message_bytes = conf.max_message_bytes,
     })
+    ctx.mode = payload_mode
+    return body, ctx
   end
 
   if payload_mode == "raw_body" then
-    return raw_body
+    return raw_body, { mode = payload_mode }
   end
 
   local inspection_name = profile_value(conf, "kong_model_request_inspection", conf.request_inspection_name, conf.request_inspection_name)
   local payload_field = profile_value(conf, "request", conf.request_payload_field, conf.request_payload_field)
 
-  return inspection_envelope(raw_body, inspection_name, payload_field, {
+  local envelope = inspection_envelope(raw_body, inspection_name, payload_field, {
     tr_id = conf.propagate_request_id and request_id() or nil,
     path = kong.request.get_path(),
     method = kong.request.get_method(),
   })
+  return envelope, { mode = payload_mode, envelope = envelope, payload_field = payload_field }
 end
 
 local function response_inspection_body(conf, raw_body)
   local payload_mode = resolve_payload_mode(conf, "response")
   if payload_mode == "chat_messages" then
-    return chat_messages_body(raw_body, "assistant", {
+    local body, ctx = chat_messages_body(raw_body, "assistant", {
       max_message_bytes = conf.max_message_bytes,
     })
+    ctx.mode = payload_mode
+    return body, ctx
   end
 
   if payload_mode == "mcp_jsonrpc" then
-    return mcp_jsonrpc_body(raw_body)
+    return mcp_jsonrpc_body(raw_body), { mode = payload_mode }
   end
 
   if payload_mode == "raw_body" then
-    return raw_body
+    return raw_body, { mode = payload_mode }
   end
 
   local inspection_name = profile_value(conf, "kong_model_response_inspection", "kong_mcp_response_inspection", conf.response_inspection_name)
   local payload_field = profile_value(conf, "response", "response", conf.response_payload_field)
 
-  return inspection_envelope(raw_body, inspection_name, payload_field, {
+  local envelope = inspection_envelope(raw_body, inspection_name, payload_field, {
     tr_id = conf.propagate_request_id and request_id() or nil,
     upstream_status = kong.response.get_status(),
   })
+  return envelope, { mode = payload_mode, envelope = envelope, payload_field = payload_field }
 end
 
 -- Standard client-facing error envelope. Detail (reason/categories) stays in
@@ -1497,6 +1793,172 @@ local function body_too_large(conf, body)
   return limit > 0 and body ~= nil and #body > limit
 end
 
+-- Chat body formats whose Redact verdicts are applied. The raw-body fallback
+-- is listed too: a verdict that masks nothing in it forwards it unchanged,
+-- and one that does is refused as "unparsed_format".
+local REDACTABLE_CHAT_FORMATS = {
+  request = true,
+  anthropic_json = true,
+  openai_json = true,
+  bedrock_json = true,
+  anthropic_sse = true,
+  openai_sse = true,
+  fallback = true,
+}
+
+-- Applies a Redact verdict to the body it was given for. Returns the new body
+-- and { edits = n }, or nil and a reason code (a fixed word, safe to log and
+-- to use as a metric label); the caller then blocks.
+local function apply_redaction(conf, phase, raw_body, inspection_ctx, decision)
+  local ctx = inspection_ctx
+  if not ctx then
+    return nil, "unsupported_mode"
+  end
+
+  if ctx.mode == "chat_messages" then
+    if not REDACTABLE_CHAT_FORMATS[ctx.format] then
+      return nil, "unsupported_mode"
+    end
+    return redaction.apply_chat(raw_body or "", ctx, decision.redaction)
+  end
+
+  -- MCP: the request (and a raw_body response) is one JSON-RPC message that AI
+  -- Defense returns whole with values masked; an mcp_jsonrpc response was sent
+  -- merged with the request's method/params, and its masked result goes back
+  -- into the original response.
+  if ctx.mode == "raw_body" and conf.profile == "mcp" then
+    return redaction.apply_mcp_message(raw_body, decision.redaction)
+  end
+  if ctx.mode == "mcp_jsonrpc" and phase == "response" then
+    return redaction.apply_mcp_response(raw_body, decision.redaction)
+  end
+  if ctx.mode == "inspection_envelope" then
+    return redaction.apply_envelope(raw_body, ctx.envelope, ctx.payload_field, decision.redaction)
+  end
+
+  return nil, "unsupported_mode"
+end
+
+-- apply_redaction must never turn a Redact verdict into a 502 or forward
+-- content AI Defense asked to mask, so an error inside it becomes a block.
+-- Only the error's code location is logged: the message could quote content.
+local function safe_apply_redaction(conf, phase, raw_body, inspection_ctx, decision)
+  local ok, new_body, info = pcall(apply_redaction, conf, phase, raw_body, inspection_ctx, decision)
+  if not ok then
+    local where = tostring(new_body):match("^([^:]+:%d+):") or "unknown"
+    kong.log.err("AI defense ", phase, " redaction raised an error at ", where)
+    return nil, "internal_error"
+  end
+  if type(new_body) ~= "string" then
+    return nil, type(info) == "string" and info or "internal_error"
+  end
+  return new_body, nil, type(info) == "table" and info or {}
+end
+
+local function redact_log_suffix(decision)
+  return " categories=" .. (categories_header(decision.categories) or "none")
+      .. " event_id=" .. tostring(decision.event_id)
+end
+
+-- Returns true when the request was blocked (the caller must stop), false
+-- when the redacted request continues upstream.
+local function redact_request(conf, decision, body, inspection_ctx)
+  if conf.redact_action == "block" then
+    record_decision(conf, "request", "block")
+    kong.log.warn("AI defense request Redact verdict handled as block (redact_action=block)",
+      redact_log_suffix(decision))
+    block_request(conf, decision.categories, decision.event_id)
+    return true
+  end
+
+  local new_body, reason, info = safe_apply_redaction(conf, "request", body, inspection_ctx, decision)
+  if not new_body then
+    record_decision(conf, "request", "block")
+    record_redaction_fallback(conf, "request", reason)
+    kong.log.warn("AI defense request redaction could not be applied (reason=", reason, "); blocking",
+      redact_log_suffix(decision))
+    block_request(conf, decision.categories, decision.event_id)
+    return true
+  end
+
+  if new_body ~= body then
+    kong.service.request.set_raw_body(new_body)
+  end
+  record_decision(conf, "request", "redact")
+  kong.log.info("AI defense request redacted edits=", tostring(info.edits or 0), redact_log_suffix(decision))
+
+  -- With latest_turn, earlier turns were neither inspected nor masked. Agent
+  -- clients resend them as they first sent them, so values masked on an earlier
+  -- request can reach the upstream later, and a resent turn that no longer
+  -- matches what the model saw can invalidate Claude's preserved thinking.
+  if inspection_ctx and inspection_ctx.mode == "chat_messages" and inspection_ctx.scope_excluded then
+    kong.log.warn("AI defense request redacted on a chat_messages_scope=latest_turn route: earlier turns ",
+      "were not inspected and may be resent unmasked, which can also invalidate preserved thinking; ",
+      "use chat_messages_scope=all to redact the whole conversation")
+  end
+
+  kong.service.request.set_header("x-ai-defense-request-decision", "redact")
+  kong.service.request.set_header("x-ai-defense-request-reason", sanitize_header_value(decision.reason))
+  kong.response.set_header("x-ai-defense-request-decision", "redact")
+  local cats = categories_header(decision.categories)
+  if cats then
+    kong.response.set_header("x-ai-defense-request-categories", sanitize_header_value(cats))
+  end
+  if decision.event_id and decision.event_id ~= "" then
+    kong.response.set_header("x-ai-defense-request-event-id", decision.event_id)
+  end
+  return false
+end
+
+local function redact_response(conf, decision, body, inspection_ctx)
+  if conf.redact_action == "block" then
+    record_decision(conf, "response", "block")
+    kong.log.warn("AI defense response Redact verdict handled as block (redact_action=block)",
+      redact_log_suffix(decision))
+    return set_blocked_response(conf, "AI_DEFENSE_RESPONSE_BLOCKED", "Response blocked by Cisco AI Defense Policy.",
+      "block", decision.categories, decision.event_id)
+  end
+
+  local new_body, reason, info = safe_apply_redaction(conf, "response", body, inspection_ctx, decision)
+  if not new_body then
+    record_decision(conf, "response", "block")
+    record_redaction_fallback(conf, "response", reason)
+    kong.log.warn("AI defense response redaction could not be applied (reason=", reason, "); blocking",
+      redact_log_suffix(decision))
+    return set_blocked_response(conf, "AI_DEFENSE_RESPONSE_BLOCKED", "Response blocked by Cisco AI Defense Policy.",
+      "block", decision.categories, decision.event_id)
+  end
+
+  if new_body ~= body then
+    kong.response.clear_header("content-length")
+    local ok, err = pcall(kong.response.set_raw_body, new_body)
+    if not ok then
+      -- The masked body could not be set, so the original must not go out.
+      local where = tostring(err):match("^([^:]+:%d+):") or "unknown"
+      kong.log.err("AI defense could not replace the redacted response body at ", where)
+      record_decision(conf, "response", "block")
+      record_redaction_fallback(conf, "response", "internal_error")
+      return set_blocked_response(conf, "AI_DEFENSE_RESPONSE_BLOCKED",
+        "Response blocked by Cisco AI Defense Policy.", "block", decision.categories, decision.event_id)
+    end
+  end
+  record_decision(conf, "response", "redact")
+  kong.log.info("AI defense response redacted edits=", tostring(info.edits or 0), redact_log_suffix(decision))
+
+  kong.response.set_header("x-ai-defense-response-decision", "redact")
+  kong.response.set_header("x-ai-defense-response-reason", sanitize_header_value(decision.reason))
+  local cats = categories_header(decision.categories)
+  if cats then
+    kong.response.set_header("x-ai-defense-response-categories", sanitize_header_value(cats))
+  end
+  if decision.event_id and decision.event_id ~= "" then
+    kong.response.set_header("x-ai-defense-response-event-id", decision.event_id)
+  end
+  if conf.propagate_request_id then
+    kong.response.set_header("x-ai-defense-transaction-id", request_id())
+  end
+end
+
 function AiDefenseGuard:access(conf)
   if conf.defense_api_key_source_header and conf.defense_api_key_source_header ~= "" then
     kong.ctx.plugin.defense_api_key = kong.request.get_header(conf.defense_api_key_source_header)
@@ -1567,7 +2029,7 @@ function AiDefenseGuard:access(conf)
     kong.log.info("AI defense request validation enabled")
 
     local decision
-    local inspection_body = request_inspection_body(conf, body)
+    local inspection_body, inspection_ctx = request_inspection_body(conf, body)
     if not inspection_body then
       return fail_request_or_continue(conf, 502, "request inspection body could not be encoded",
         "AI_DEFENSE_REQUEST_UNAVAILABLE")
@@ -1578,19 +2040,25 @@ function AiDefenseGuard:access(conf)
       return fail_request_or_continue(conf, 502, err, "AI_DEFENSE_REQUEST_UNAVAILABLE")
     end
 
-    if not decision.allowed then
+    if decision.verdict == "redact" then
+      -- A blocked request stops here; a redacted one continues, so the
+      -- response setup below (buffering, accept-encoding: identity) still runs.
+      if redact_request(conf, decision, body, inspection_ctx) then
+        return
+      end
+    elseif decision.verdict == "block" then
       record_decision(conf, "request", "block")
       kong.log.warn("request blocked by AI defense: ", decision.reason,
         " categories=", categories_header(decision.categories) or "none")
       return block_request(conf, decision.categories, decision.event_id)
-    end
-
-    record_decision(conf, "request", "allow")
-    kong.log.info("AI defense request validation allowed reason=", sanitize_header_value(decision.reason))
-    kong.service.request.set_header("x-ai-defense-request-decision", "allow")
-    kong.service.request.set_header("x-ai-defense-request-reason", sanitize_header_value(decision.reason))
-    if decision.event_id and decision.event_id ~= "" then
-      kong.response.set_header("x-ai-defense-request-event-id", decision.event_id)
+    else
+      record_decision(conf, "request", "allow")
+      kong.log.info("AI defense request validation allowed reason=", sanitize_header_value(decision.reason))
+      kong.service.request.set_header("x-ai-defense-request-decision", "allow")
+      kong.service.request.set_header("x-ai-defense-request-reason", sanitize_header_value(decision.reason))
+      if decision.event_id and decision.event_id ~= "" then
+        kong.response.set_header("x-ai-defense-request-event-id", decision.event_id)
+      end
     end
   end
 
@@ -1627,7 +2095,7 @@ function AiDefenseGuard:response(conf)
       "AI_DEFENSE_PAYLOAD_TOO_LARGE")
   end
 
-  local inspection_body = response_inspection_body(conf, upstream_body)
+  local inspection_body, inspection_ctx = response_inspection_body(conf, upstream_body)
   if not inspection_body then
     return fail_response_or_continue(conf, "response inspection body could not be encoded",
       "AI_DEFENSE_RESPONSE_UNAVAILABLE")
@@ -1646,7 +2114,11 @@ function AiDefenseGuard:response(conf)
     return fail_response_or_continue(conf, err, "AI_DEFENSE_RESPONSE_UNAVAILABLE")
   end
 
-  if not decision.allowed then
+  if decision.verdict == "redact" then
+    return redact_response(conf, decision, upstream_body, inspection_ctx)
+  end
+
+  if decision.verdict == "block" then
     record_decision(conf, "response", "block")
     kong.log.warn("response blocked by AI defense: ", decision.reason,
       " categories=", categories_header(decision.categories) or "none")
@@ -1666,5 +2138,27 @@ function AiDefenseGuard:response(conf)
     kong.response.set_header("x-ai-defense-transaction-id", request_id())
   end
 end
+
+-- Internal functions exposed for the unit tests under tests/. Not part of the
+-- plugin's interface; Kong never reads this field.
+AiDefenseGuard._internal = {
+  action_from_body = action_from_body,
+  collect_violation_categories = collect_violation_categories,
+  normalize_content = normalize_content,
+  clip = clip,
+  structured_content = structured_content,
+  anthropic_assistant_message = anthropic_assistant_message,
+  anthropic_sse_content = anthropic_sse_content,
+  openai_sse_content = openai_sse_content,
+  chat_messages_body = chat_messages_body,
+  mcp_jsonrpc_body = mcp_jsonrpc_body,
+  inspection_envelope = inspection_envelope,
+  request_inspection_body = request_inspection_body,
+  response_inspection_body = response_inspection_body,
+  circuit_is_open = circuit_is_open,
+  redaction_from_body = redaction_from_body,
+  structured_content_tracked = structured_content_tracked,
+  normalize_content_tracked = normalize_content_tracked,
+}
 
 return AiDefenseGuard
