@@ -19,7 +19,7 @@ local http = require "resty.http"
 local redaction = require "kong.plugins.ai-defense-intercept.redaction"
 
 local AiDefenseGuard = {
-  VERSION = "0.8.1",
+  VERSION = "0.8.2",
   PRIORITY = 1000,
 }
 
@@ -1209,7 +1209,8 @@ local function chat_messages_body(raw_body, default_role, opts)
 
   local function single(format, message, unit)
     ctx.format = format
-    meta[1] = { role = message.role, kind = "string", units = { unit }, source_index = 1 }
+    meta[1] = { role = message.role, kind = "string", units = { unit }, source_index = 1,
+      tool_calls = message.tool_calls }
     return cjson.encode({ messages = { message } }), ctx
   end
 
@@ -1245,7 +1246,8 @@ local function chat_messages_body(raw_body, default_role, opts)
         end
         table.insert(messages, m)
         table.insert(meta, { role = "assistant", kind = "string",
-          units = { { sent = sent, segs = redaction.seg_clip(choice.segs, max_bytes) } }, source_index = c })
+          units = { { sent = sent, segs = redaction.seg_clip(choice.segs, max_bytes) } }, source_index = c,
+          tool_calls = m.tool_calls })
       end
     end
     if #messages > 0 then
@@ -1883,6 +1885,11 @@ local function redact_request(conf, decision, body, inspection_ctx)
 
   if new_body ~= body then
     kong.service.request.set_raw_body(new_body)
+    -- The response check sends the request's params with the reply; send
+    -- the masked ones the upstream received, not the original values.
+    if kong.ctx.plugin.mcp_request then
+      capture_mcp_request(new_body)
+    end
   end
   record_decision(conf, "request", "redact")
   kong.log.info("AI defense request redacted edits=", tostring(info.edits or 0), redact_log_suffix(decision))

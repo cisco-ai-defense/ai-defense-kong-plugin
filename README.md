@@ -123,6 +123,9 @@ is replaced in the first one and removed from the others, which may become empty
 in OpenAI streams only `choices[].delta.content` is edited, and chunk metadata, role deltas, tool-call
 fragments, `finish_reason`, usage chunks and `data: [DONE]` pass through unchanged. Tool calls are never masked: when a reply that contains tool calls needs redacting, AI Defense answers
 Block instead of Redact, even when the detected values are only in the reply text, and the reply is blocked.
+If AI Defense ever returns a Redact verdict whose masked message changes a tool call's name or arguments,
+the plugin blocks (`tool_call_masked`) rather than forward the arguments unmasked. Event streams may end
+lines with CRLF, LF or a lone CR; the line endings are kept.
 Messages shortened by `max_message_bytes` have the inspected start and end masked; the middle, which AI
 Defense never saw, is forwarded as received.
 
@@ -131,11 +134,15 @@ Defense never saw, is forwarded as received.
 only in strings that gained tokens; those strings are written into the original body. For a response
 (`mcp_jsonrpc`), the masked `result` (or `error`) is put back into the server's reply, as plain JSON or as
 an event stream with one message, keeping its framing. Masks AI Defense applied only to the request's
-`params` (sent along for context) do not change the response.
+`params` (sent along for context) do not change the response. When the request itself was redacted, the
+response check carries the masked `params` the server received, not the original values.
 
-**`inspection_envelope`**: the body travels as one string argument of a `tools/call` message. The
-masked argument becomes the new body when the rest of the envelope is unchanged and the argument is the
-original body with substrings replaced by tokens (and still valid JSON if the body was JSON).
+**`inspection_envelope`**: the body travels as one string argument of a `tools/call` message. For a
+JSON object or array body, the masked argument must parse and differ from the original only in string
+values that gained tokens (no key, value or type changed or removed); those strings are written into the
+original body. Any other body is replaced by the masked argument when it is the original with substrings
+replaced by tokens. Masks in the arguments the plugin adds (`path`, `method`, `tr_id`, ...) are ignored,
+since they are not forwarded; they must keep their structure.
 
 **Which payload modes apply masks:**
 
@@ -209,7 +216,8 @@ content AI Defense asked to mask. Each such block is counted in
 | `alignment_failed` | The masked text is not the sent text with tokens at reported positions (includes a whole message replaced by `REDACTED`). |
 | `unmapped_region` | A mask covers text the plugin added (the truncation marker, a join between two texts). |
 | `unparsed_format` | A mask falls in content the plugin sent as raw or encoded text (a format it does not parse, a message with no text parts). |
-| `structure_mismatch` | A masked MCP message differs in more than masked strings (id, method, keys, numbers). |
+| `structure_mismatch` | A masked MCP message or `inspection_envelope` JSON body differs in more than masked strings (id, method, keys, numbers). |
+| `tool_call_masked` | The masked message changes a tool call (name or arguments); tool calls are forwarded as received. |
 | `multi_message` | An MCP response event stream holding more than one message. |
 | `invalid_output` | The rewritten body would not parse. |
 | `internal_error` | Unexpected error while applying the masks. |

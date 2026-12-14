@@ -257,64 +257,105 @@ function M.align(sent, masked, spans)
   end
   starts, ends = sorted_unique(starts), sorted_unique(ends)
 
+  -- A depth-first search over states (i, j, k): i and j are 0-based byte
+  -- positions in sent and masked, k the index of the next candidate start in
+  -- `starts` (all of them >= i). At a candidate start p the search first tries
+  -- a mask from p to each later candidate end (a token in masked), in order,
+  -- then no mask at p. The stack is explicit rather than recursive: one level
+  -- per candidate start would overflow the Lua stack on texts with a few
+  -- thousand detected values. Options are generated one at a time, and states
+  -- that cannot reach the end are memoised.
   local failed = {}
 
-  -- i, j: 0-based byte positions in sent and masked; k: index of the next
-  -- candidate start in `starts` (all of them >= i).
-  local function solve(i, j, k)
-    local key = i .. ":" .. j .. ":" .. k
-    if failed[key] then
-      return nil
+  -- First index in `ends` whose value is > p (ends is sorted).
+  local function first_end_after(p)
+    local lo, hi = 1, #ends + 1
+    while lo < hi do
+      local mid = math.floor((lo + hi) / 2)
+      if ends[mid] > p then
+        hi = mid
+      else
+        lo = mid + 1
+      end
     end
+    return lo
+  end
 
+  -- Prepares a frame for state (i, j, k). Returns "done" when the rest of
+  -- sent and masked match with no more masks, "dead" when the state cannot
+  -- succeed, or "open" with the frame ready for next_option().
+  local function enter(frame)
+    local i, j, k = frame.i, frame.j, frame.k
+    frame.key = i .. ":" .. j .. ":" .. k
+    if failed[frame.key] then
+      return "dead"
+    end
     local p = starts[k]
     if not p then
-      if sent:sub(i + 1) == masked:sub(j + 1) then
-        return {}
-      end
-      failed[key] = true
-      return nil
+      return sent:sub(i + 1) == masked:sub(j + 1) and "done" or "dead"
     end
-
     local len = p - i
     if masked:sub(j + 1, j + len) ~= sent:sub(i + 1, p) then
-      failed[key] = true
-      return nil
+      return "dead"
     end
-    local jp = j + len
+    frame.p, frame.jp = p, j + len
+    frame.token = masked:match(TOKEN_PATTERN, frame.jp + 1)
+    frame.ei = frame.token and first_end_after(p) or (#ends + 1)
+    frame.k2 = k
+    frame.skip_tried = false
+    return "open"
+  end
 
-    -- A mask starting at p: a token in masked, then any later candidate end.
-    local token = masked:match(TOKEN_PATTERN, jp + 1)
-    if token then
-      for _, e in ipairs(ends) do
-        if e > p then
-          local k2 = k
-          while starts[k2] and starts[k2] < e do
-            k2 = k2 + 1
-          end
-          local rest = solve(e, jp + #token, k2)
-          if rest then
-            table.insert(rest, 1, { s = p, e = e, token = token })
-            return rest
-          end
-        end
+  -- The next state to try from frame, with the edit taking it there (false
+  -- for "no mask at p"), or nil when every option has been tried.
+  local function next_option(frame)
+    local e = ends[frame.ei]
+    if e then
+      frame.ei = frame.ei + 1
+      while starts[frame.k2] and starts[frame.k2] < e do
+        frame.k2 = frame.k2 + 1
       end
+      return { i = e, j = frame.jp + #frame.token, k = frame.k2 },
+        { s = frame.p, e = e, token = frame.token }
     end
-
-    -- No mask at p.
-    local rest = solve(i, j, k + 1)
-    if rest then
-      return rest
+    if not frame.skip_tried then
+      frame.skip_tried = true
+      return { i = frame.i, j = frame.j, k = frame.k + 1 }, false
     end
-    failed[key] = true
     return nil
   end
 
-  local edits = solve(0, 0, 1)
-  if not edits then
-    return nil, "alignment_failed"
+  local stack = { { i = 0, j = 0, k = 1 } }
+  while #stack > 0 do
+    local frame = stack[#stack]
+    if not frame.entered then
+      frame.entered = true
+      local state = enter(frame)
+      if state == "done" then
+        local edits = {}
+        for d = 1, #stack - 1 do
+          if stack[d].chosen then
+            edits[#edits + 1] = stack[d].chosen
+          end
+        end
+        return edits
+      end
+      frame.dead = state == "dead"
+    end
+
+    local child, edit
+    if not frame.dead then
+      child, edit = next_option(frame)
+    end
+    if child then
+      frame.chosen = edit
+      stack[#stack + 1] = child
+    else
+      failed[frame.key] = true
+      stack[#stack] = nil
+    end
   end
-  return edits
+  return nil, "alignment_failed"
 end
 
 ---------------------------------------------------------------------------
@@ -692,14 +733,20 @@ end
 ---------------------------------------------------------------------------
 
 -- Split a body into lines, keeping each line ending so the stream can be
--- reassembled byte for byte: { { text = <line>, eol = "\n" | "\r\n" | "" } }.
+-- reassembled byte for byte:
+-- { { text = <line>, eol = "\n" | "\r\n" | "\r" | "" } }.
+-- Event streams may end lines with CRLF, LF or a lone CR.
 function M.sse_lines(raw)
   local lines, pos = {}, 1
   while pos <= #raw do
-    local s, e = raw:find("\r?\n", pos)
+    local s = raw:find("[\r\n]", pos)
     if not s then
       lines[#lines + 1] = { text = raw:sub(pos), eol = "" }
       break
+    end
+    local e = s
+    if raw:byte(s) == 13 and raw:byte(s + 1) == 10 then
+      e = s + 1
     end
     lines[#lines + 1] = { text = raw:sub(pos, s - 1), eol = raw:sub(s, e) }
     pos = e + 1
@@ -793,6 +840,40 @@ local function rewrite_origins(raw, origins, new_texts)
   return out
 end
 
+-- True when the tool calls in AI Defense's masked message are the ones the
+-- plugin sent: same count, names and arguments (compared as decoded JSON when
+-- both parse). Tool calls are forwarded as received, so a masked argument
+-- cannot be honoured. AI Defense usually leaves tool calls out of
+-- redacted_content (it answers Block when they need masking); absent means
+-- nothing in them was masked.
+local function tool_calls_unchanged(sent, masked)
+  if masked == nil or masked == cjson.null then
+    return true
+  end
+  if type(masked) ~= "table" then
+    return false
+  end
+  sent = sent or {}
+  if #masked ~= #sent then
+    return false
+  end
+  for t, call in ipairs(sent) do
+    local mc = masked[t]
+    local fn, mfn = call["function"] or {}, type(mc) == "table" and mc["function"] or nil
+    if type(mfn) ~= "table" or mfn.name ~= fn.name then
+      return false
+    end
+    if mfn.arguments ~= fn.arguments then
+      local a, b = cjson.decode(fn.arguments or ""), cjson.decode(mfn.arguments or "")
+      local changes = type(a) == "table" and type(b) == "table" and M.masked_tree_diff(a, b)
+      if not changes or #changes > 0 then
+        return false
+      end
+    end
+  end
+  return true
+end
+
 -- raw:  the original request or response body
 -- ctx:  the provenance context from the chat_messages builder
 -- red:  { content = redacted_content, spans = { { msg, part, s, e } } }
@@ -815,6 +896,9 @@ function M.apply_chat(raw, ctx, red)
     local mm = masked[m]
     if type(mm) ~= "table" or mm.role ~= meta.role then
       return nil, "shape_mismatch"
+    end
+    if not tool_calls_unchanged(meta.tool_calls, mm.tool_calls) then
+      return nil, "tool_call_masked"
     end
 
     -- work: one entry per piece of text to align, { sent, segs, masked, spans }
@@ -1070,12 +1154,12 @@ function M.apply_envelope(raw, envelope, field, red)
       return nil, "structure_mismatch"
     end
   end
+  -- The other arguments (path, method, tr_id, ...) were added by the plugin
+  -- and are not forwarded, so masks in them are ignored; only their structure
+  -- must be unchanged.
   for k, v in pairs(sent_args) do
-    if k ~= field then
-      local changes = M.masked_tree_diff(v, masked_args[k])
-      if not changes or #changes > 0 then
-        return nil, "structure_mismatch"
-      end
+    if k ~= field and not M.masked_tree_diff(v, masked_args[k]) then
+      return nil, "structure_mismatch"
     end
   end
 
@@ -1087,11 +1171,29 @@ function M.apply_envelope(raw, envelope, field, red)
   if payload == raw then
     return raw, { edits = 0 }
   end
+
+  -- A JSON body: the masks must replace text inside string values only, with
+  -- every key, value and type unchanged; the masked strings are spliced into
+  -- the original bytes, as for MCP messages.
+  local original = cjson.decode(raw)
+  if original ~= nil and cjson.decode(payload) == nil then
+    return nil, "invalid_output"
+  end
+  if type(original) == "table" then
+    local masked_body = cjson.decode(payload)
+    local changes, diff_reason = M.masked_tree_diff(original, masked_body)
+    if not changes then
+      return nil, diff_reason
+    end
+    local out, err = splice_checked(raw, changes)
+    if not out then
+      return nil, err
+    end
+    return out, { edits = #changes }
+  end
+
   if not M.is_token_substitution(raw, payload) then
     return nil, "structure_mismatch"
-  end
-  if cjson.decode(raw) ~= nil and cjson.decode(payload) == nil then
-    return nil, "invalid_output"
   end
   return payload, { edits = 1 }
 end
