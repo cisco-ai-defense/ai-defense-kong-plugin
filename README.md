@@ -10,6 +10,17 @@ It operates in two phases:
 - **Access phase** — inspects the client request (prompt / MCP tool call) before forwarding upstream.
 - **Response phase** — inspects the upstream response (completion / MCP tool result) before returning it to the client.
 
+## Integration modes
+
+Cisco AI Defense integrates with Kong in two ways. This guide covers **API Intercept** mode (the
+`ai-defense-intercept` plugin) in detail; **Gateway** mode needs no plugin at all (see
+[Gateway Mode](#gateway-mode)).
+
+| Mode | How traffic is inspected | Kong service `url` points to | Plugin required |
+| --- | --- | --- | --- |
+| **API Intercept** (this plugin) | Kong calls the AI Defense **inspection API** out-of-band, then blocks or forwards based on the verdict | your real LLM / MCP endpoint | `ai-defense-intercept` |
+| **Gateway** | Inspection happens **inline** inside the AI Defense **gateway**, which proxies to the LLM / MCP server | the AI Defense **gateway endpoint** | none |
+
 ## How it works
 
 The plugin captures the request and/or response, transforms it into the inspection
@@ -254,10 +265,19 @@ immutable). Use the **volume mount** for local development.
 Copy the plugin files (`handler.lua`, `schema.lua`) from
 `plugins/ai-defense-intercept/`.
 
-### Kong Konnect: upload the plugin schema
+### Kong Self-Managed
 
-For Konnect-managed control planes, upload the plugin schema once via the Control Planes API, then
-deploy the plugin files to your data plane using one of the options below.
+You run and manage the Kong data planes yourself (your own Docker image or Kubernetes deployment).
+Install the plugin on your data planes using one of the options below. For Kong-managed
+**Dedicated Cloud Gateways** (Kong operates the data planes), use custom-plugin streaming instead —
+see [Kong Dedicated Cloud Enterprise Gateway](#kong-dedicated-cloud-enterprise-gateway).
+
+#### Kong Konnect control plane — upload the plugin schema (optional)
+
+Only needed when your self-managed data planes attach to a **Konnect control plane**: the control
+plane needs the schema to validate the plugin's config. Skip this for standalone Kong with no
+Konnect control plane — the schema is baked into the image or provided via ConfigMap (Options 2
+and 3).
 
 ```sh
 export KONNECT_TOKEN="your-konnect-personal-access-token"
@@ -270,7 +290,12 @@ curl -X POST \
   -d "{\"lua_schema\": $(jq -Rs '.' schema.lua)}"
 ```
 
-### Option 1 — Docker with volume mount (development)
+#### Deployment options
+
+Install the plugin files on your self-managed data planes one of three ways. For **production**,
+prefer the custom Docker image (Option 2).
+
+##### Option 1 — Docker with volume mount (development)
 
 Mount the plugin source into a stock Kong Gateway image and enable it. Recommended for
 **development only** (the plugin is mounted at runtime, not baked in).
@@ -291,7 +316,7 @@ services:
 docker compose up -d
 ```
 
-### Option 2 — Custom Docker image (production, recommended)
+##### Option 2 — Custom Docker image (production, recommended)
 
 Bake the plugin into the image so it is self-contained and reproducible:
 
@@ -314,7 +339,7 @@ docker push <registry>/ai-defense-kong-plugin:<tag>
 This repository's [`docker/Dockerfile`](../docker/Dockerfile) additionally bakes the declarative
 config as a template and renders secrets at startup — see the [README](../README.md).
 
-### Option 3 — Kubernetes
+##### Option 3 — Kubernetes
 
 **Recommended:** deploy the custom image from Option 2 (plugin baked in):
 
@@ -366,7 +391,7 @@ spec:
             name: ai-defense-intercept-plugin
 ```
 
-### Verify the plugin is loaded
+#### Verify the plugin is loaded
 
 ```bash
 # Plugin files present
@@ -379,6 +404,61 @@ curl -s http://localhost:8001/ | grep -o ai-defense-intercept   # Admin API (kee
 ```
 
 You should see both `handler.lua` and `schema.lua`.
+
+### Kong Dedicated Cloud Enterprise Gateway
+
+Dedicated Cloud Gateway data planes are operated by Kong, so customers cannot install custom files
+or build their own data-plane image. Instead, the plugin's schema and handler are uploaded to the
+Konnect control plane. Konnect then distributes the plugin to all managed data planes associated
+with that control plane.
+
+```
+POST /v2/control-planes/{controlPlaneId}/core-entities/custom-plugins
+```
+
+The request contains:
+
+```json
+{
+  "name": "plugin-name",
+  "handler": "<contents of handler.lua>",
+  "schema": "<contents of schema.lua>"
+}
+```
+
+Example:
+
+```sh
+export KONNECT_TOKEN="your-konnect-personal-or-system-access-token"
+export CONTROL_PLANE_ID="your-control-plane-id"
+
+curl -X POST \
+  "https://us.api.konghq.com/v2/control-planes/${CONTROL_PLANE_ID}/core-entities/custom-plugins" \
+  -H "Authorization: Bearer ${KONNECT_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n \
+        --arg name "ai-defense-intercept" \
+        --rawfile handler handler.lua \
+        --rawfile schema schema.lua \
+        '{name: $name, handler: $handler, schema: $schema}')"
+```
+
+Streaming-plugin requirements and limitations:
+
+- The plugin must be written in Lua.
+- Each plugin must have a unique name.
+- Each plugin consists of one `handler.lua` and one `schema.lua`.
+- All plugin logic must be self-contained in those files.
+- DAOs, migrations, custom Admin APIs, additional Lua modules and external shared libraries are unsupported.
+- The plugin cannot execute an `init_worker` handler or create timers.
+- The plugin cannot read from or write to the Gateway filesystem.
+- Kong documents a 100 KB upload limit for plugin files.
+- Custom validation must be performed in `handler.lua`, rather than through custom schema validation.
+- A Konnect personal or system access token is required.
+
+Multiple custom plugins can be uploaded; the handler/schema restriction applies independently to
+each plugin. The `ai-defense-intercept` plugin meets these constraints — a single `handler.lua` and
+`schema.lua`, no external modules, no `init_worker` or timers, and no filesystem access.
 
 ## Enable Cisco AI Defense Intercept
 
@@ -399,39 +479,6 @@ plugins:
       check_request: true
       check_response: true
 ```
-
-### Echo client headers back on the response (companion recipe)
-
-The plugin surfaces its own correlation id (`x-ai-defense-transaction-id`). If you also
-want selected **client request headers reflected back on the response** — for example a
-session id or a correlation id that an agent client sends on every request — that is a
-Kong concern, not a plugin feature. A stock `post-function` on the same route echoes any
-headers you list, unchanged. Add the header names you want reflected to `echo_headers`:
-
-```yaml
-plugins:
-  - name: post-function
-    config:
-      header_filter:
-        - |
-          local echo_headers = {
-            "x-session-id",
-            "x-request-id",
-            "x-correlation-id",
-          }
-          for _, name in ipairs(echo_headers) do
-            local value = kong.request.get_header(name)
-            if value then kong.response.set_header(name, value) end
-          end
-```
-
-Notes:
-
-- Use the `header_filter` phase (not `access`) so `kong.response.set_header` lands on the
-  proxied upstream response; the request headers are still readable there.
-- Requires `KONG_UNTRUSTED_LUA=on` (the serverless `post-function` plugin must be enabled).
-- Headers are echoed **as-is**. List only headers that are safe to reflect — do not echo
-  credential / authorization headers back to the client.
 
 ### Admin API (DB-backed Kong Gateway)
 
@@ -465,6 +512,39 @@ For the AI Defense key, prefer a Kong
 [Vault reference](https://docs.konghq.com/gateway/latest/kong-enterprise/secrets-management/)
 (`defense_api_key: "{vault://env/ai-defense-key}"`) or supply it per request via
 `defense_api_key_source_header`. Never hardcode the key.
+
+## Echo client headers back on the response
+
+The plugin surfaces its own correlation id (`x-ai-defense-transaction-id`). If you also want
+selected **client request headers reflected back on the response** — for example a session id or a
+correlation id that an agent client sends on every request — that is a Kong concern, not a plugin
+feature. A stock `post-function` on the same route echoes any headers you list, unchanged. Add the
+header names you want reflected to `echo_headers`:
+
+```yaml
+plugins:
+  - name: post-function
+    config:
+      header_filter:
+        - |
+          local echo_headers = {
+            "x-session-id",
+            "x-request-id",
+            "x-correlation-id",
+          }
+          for _, name in ipairs(echo_headers) do
+            local value = kong.request.get_header(name)
+            if value then kong.response.set_header(name, value) end
+          end
+```
+
+Notes:
+
+- Use the `header_filter` phase (not `access`) so `kong.response.set_header` lands on the proxied
+  upstream response; the request headers are still readable there.
+- Requires `KONG_UNTRUSTED_LUA=on` (the serverless `post-function` plugin must be enabled).
+- Headers are echoed **as-is**. List only headers that are safe to reflect — do not echo credential
+  / authorization headers back to the client.
 
 ## Test
 
@@ -525,6 +605,58 @@ retries, callout latency).
 | PII/violations not blocked | Confirm the content reaches the inspected payload (esp. MCP, where only the prompt string is scanned), and that the AI Defense **policy** for your tenant enforces (blocks) the ruleset rather than monitors it. |
 | MCP response inspection 400 (`requires method and params`) | Ensure `response_payload_mode: mcp_jsonrpc` (the plugin merges request `method`/`params` into the response payload). |
 | Reason shows only `Block` | Upgrade to the standardized error format; the triggering rulesets appear in `x-ai-defense-categories` / logs. |
+
+## Gateway Mode
+
+In gateway mode you do **not** run the inspection plugin. Instead, point the Kong service at the
+**AI Defense gateway endpoint** for your connection — that is, replace the LLM / MCP endpoint with
+its AI Defense gateway equivalent. The gateway inspects the traffic inline and forwards it to the
+underlying model / MCP server.
+
+You get the gateway endpoint (with your tenant id, connection id, and — for MCP — server id) from
+the AI Defense console when you create a connection.
+
+**LLM / model endpoint** — replace the model URL with the gateway URL:
+
+```diff
+- url: https://<your-llm-host>/openai/deployments/<deployment>/chat/completions
++ # Gateway: Kong -> AI Defense gateway -> model (inline inspection)
++ url: https://<ai-defense-gateway-host>/<tenant-id>/connections/<connection-id>/openai/deployments/<deployment>/chat/completions
+```
+
+**MCP endpoint** — replace the MCP server URL with the MCP gateway URL:
+
+```diff
+- url: https://<your-mcp-host>/mcp
++ # Gateway: Kong -> AI Defense MCP gateway -> MCP server (inline inspection)
++ url: https://<ai-defense-mcp-gateway-host>/mcp/tenant/<tenant-id>/connections/<connection-id>/server/<server-id>
+```
+
+Declarative example (gateway mode — note there is **no** `ai-defense-intercept` plugin):
+
+```yaml
+services:
+  - name: model-gateway
+    url: https://<ai-defense-gateway-host>/<tenant-id>/connections/<connection-id>/openai/deployments/<deployment>/chat/completions
+    routes:
+      - name: model-gateway-route
+        paths:
+          - /model/gateway
+    # No ai-defense-intercept plugin: the AI Defense gateway inspects inline.
+
+  - name: mcp-gateway
+    url: https://<ai-defense-mcp-gateway-host>/mcp/tenant/<tenant-id>/connections/<connection-id>/server/<server-id>
+    routes:
+      - name: mcp-gateway-route
+        paths:
+          - /mcp/gateway
+    # No ai-defense-intercept plugin: the AI Defense gateway inspects inline.
+```
+
+> **Which mode?** Use **gateway mode** when AI Defense should also broker the upstream connection
+> (managed upstream credentials, connection-level policy) and you want the simplest Kong config —
+> you only swap the URL. Use **API Intercept** when Kong must keep talking directly to your existing
+> model / MCP endpoint and you want AI Defense to inspect without changing the upstream.
 
 ## Related resources
 
