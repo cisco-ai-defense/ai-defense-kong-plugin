@@ -412,6 +412,16 @@ or build their own data-plane image. Instead, the plugin's schema and handler ar
 Konnect control plane. Konnect then distributes the plugin to all managed data planes associated
 with that control plane.
 
+> **Important — set `KONG_UNTRUSTED_LUA=lax` when creating the Dedicated Cloud Gateway.** Streamed
+> custom plugins run inside the data plane's Lua sandbox (`untrusted_lua`), which defaults to
+> `strict` and **disallows all network I/O**. This plugin's core function is an outbound HTTPS
+> callout to the AI Defense inspection API, so under `strict` it will not load or work at all — the
+> plugin is effectively useless. Set `KONG_UNTRUSTED_LUA=lax` at gateway-creation time (`lax` =
+> `strict` plus network APIs/modules, vaults, cache, and read-only config access). `off` and
+> `strict` block the callout; `on` and `sandbox` work but are not recommended. This constraint is
+> specific to Dedicated Cloud Gateways — a self-managed, image-baked plugin is trusted code and is
+> not subject to `untrusted_lua`.
+
 ```
 POST /v2/control-planes/{controlPlaneId}/core-entities/custom-plugins
 ```
