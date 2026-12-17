@@ -15,11 +15,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local cjson = require "cjson.safe"
-local http = require "resty.http"
 local redaction = require "kong.plugins.ai-defense-intercept.redaction"
 
 local AiDefenseGuard = {
-  VERSION = "0.8.2",
+  VERSION = "0.8.3",
   PRIORITY = 1000,
 }
 
@@ -110,6 +109,13 @@ local function profile_value(conf, model_value, mcp_value, custom_value)
 end
 
 local function read_request_body_file(max_allowed_file_size)
+  -- Kong's custom-plugin sandbox (Konnect Dedicated Cloud Gateways) exposes no
+  -- file access. Kong 3.9.2+ reads spooled bodies in get_raw_body itself, so
+  -- this fallback is only needed by older Kong outside the sandbox.
+  if type(io) ~= "table" or type(io.open) ~= "function" then
+    return nil, "request body is in a temporary file and file access is not available"
+  end
+
   local ok, body_file = pcall(ngx.req.get_body_file)
   if not ok then
     return nil, "failed to locate cached request body: " .. tostring(body_file)
@@ -179,18 +185,23 @@ local function get_response_body()
   return body or "", nil
 end
 
+-- Returns the AI Defense key and where it came from: "request" (the caller's
+-- defense_api_key_source_header), "config" (defense_api_key), or nil.
 local function defense_api_key(conf)
   local ctx_key = kong.ctx.plugin.defense_api_key
   if ctx_key and ctx_key ~= "" then
-    return ctx_key
+    return ctx_key, "request"
   end
 
   if conf.defense_api_key and conf.defense_api_key ~= "" then
-    return conf.defense_api_key
+    return conf.defense_api_key, "config"
   end
 
   if conf.defense_api_key_source_header and conf.defense_api_key_source_header ~= "" then
-    return kong.request.get_header(conf.defense_api_key_source_header)
+    local key = kong.request.get_header(conf.defense_api_key_source_header)
+    if key and key ~= "" then
+      return key, "request"
+    end
   end
 
   return nil
@@ -401,16 +412,27 @@ local function collect_violation_categories(body, verdict, acc, seen)
   return acc
 end
 
--- Shared memory zone used for both metrics counters and the circuit breaker.
--- Falls back to nil (no-op metrics / per-worker breaker) when the operator did
--- not declare the lua_shared_dict, so the plugin never hard-fails on a missing
--- zone.
+-- Shared memory zone holding circuit-breaker state across workers. Falls back
+-- to nil (per-worker breaker) when the operator did not declare the
+-- lua_shared_dict, or when ngx.shared itself is unavailable (Kong's
+-- custom-plugin sandbox, e.g. Konnect Dedicated Cloud Gateways), so the plugin
+-- never hard-fails on a missing zone. Warns once per worker.
+local shared_warned = false
+
 local function shared_zone(conf)
   local name = conf.shared_dict
   if not name or name == "" then
     return nil
   end
-  return ngx.shared[name]
+  local shared = ngx.shared
+  local zone = shared and shared[name] or nil
+  if not zone and not shared_warned then
+    shared_warned = true
+    kong.log.warn("AI defense: shared dict '", name, "' ",
+      shared and "is not declared" or "is not available (custom-plugin sandbox)",
+      "; circuit breaker state is per worker")
+  end
+  return zone
 end
 
 -- Metrics are published through Kong's bundled Prometheus plugin: we register
@@ -421,11 +443,15 @@ end
 -- prometheus plugin (13), so the exporter may not be initialized yet during our
 -- init_worker. We retry on each request until the instance is available, then
 -- cache it per worker. All recording is best-effort and never affects traffic.
+-- If the exporter module can't be loaded at all (Kong's custom-plugin sandbox
+-- refuses it, e.g. on Konnect Dedicated Cloud Gateways), that won't change in
+-- this worker: remember it, log once, and stop trying.
 local prom_metrics
 local prom_warn_logged = false
+local prom_unavailable = false
 
 local function ensure_metrics(conf)
-  if not conf.metrics then
+  if not conf.metrics or prom_unavailable then
     return nil
   end
 
@@ -435,6 +461,8 @@ local function ensure_metrics(conf)
 
   local ok, exporter = pcall(require, "kong.plugins.prometheus.exporter")
   if not ok or type(exporter) ~= "table" or not exporter.get_prometheus then
+    prom_unavailable = true
+    kong.log.warn("AI defense: Prometheus exporter unavailable; plugin metrics disabled")
     return nil
   end
 
@@ -623,9 +651,42 @@ local function circuit_record_failure(conf)
   end
 end
 
+-- resty.http is loaded on first use, not when the module loads: Kong runs a
+-- custom plugin's top level to validate it at upload time, and a control plane
+-- validating under KONG_UNTRUSTED_LUA=strict would refuse the module. If the
+-- data plane refuses it too (not lax), that won't change in this worker:
+-- remember the error and log it once.
+local http
+local http_unavailable
+
+local function http_module()
+  if http then
+    return http
+  end
+  if http_unavailable then
+    return nil, http_unavailable
+  end
+  local ok, mod = pcall(require, "resty.http")
+  if ok and type(mod) == "table" then
+    http = mod
+    return http
+  end
+  http_unavailable = "resty.http unavailable: " .. tostring(mod)
+  kong.log.err("AI defense: cannot load resty.http (", tostring(mod), "); on Konnect ",
+    "Dedicated Cloud Gateways set KONG_UNTRUSTED_LUA=lax")
+  return nil, http_unavailable
+end
+
 local function call_defense(conf, body, phase)
   if body == nil or body == "" then
     body = "{}"
+  end
+
+  -- A gateway configuration problem, not an AI Defense failure: no callout is
+  -- made and the circuit breaker is not touched.
+  local http_lib, http_err = http_module()
+  if not http_lib then
+    return nil, "callout error: " .. http_err
   end
 
   if circuit_is_open(conf) then
@@ -649,7 +710,7 @@ local function call_defense(conf, body, phase)
     headers[name] = value
   end
 
-  local api_key = defense_api_key(conf)
+  local api_key, api_key_source = defense_api_key(conf)
   if api_key and api_key ~= "" then
     headers[conf.defense_api_key_header] = api_key
   end
@@ -667,7 +728,7 @@ local function call_defense(conf, body, phase)
   local res, err
 
   for attempt = 1, attempts do
-    local httpc = http.new()
+    local httpc = http_lib.new()
     httpc:set_timeout(conf.timeout)
 
     res, err = httpc:request_uri(conf.defense_url, {
@@ -709,9 +770,15 @@ local function call_defense(conf, body, phase)
   -- A non-2xx from the inspection API (e.g. 401/403 auth failure, 5xx) is an
   -- operational error, NOT a content decision. Surfacing it as a "block" would
   -- mask misconfiguration, so we route it through the fail-open/closed path
-  -- and count it toward the circuit breaker.
+  -- and count it toward the circuit breaker. Exception: a 401/403 caused by a
+  -- caller-supplied (or missing) key is that caller's problem; counting it
+  -- would let one client open the breaker for everyone.
   if res.status < 200 or res.status >= 300 then
-    circuit_record_failure(conf)
+    local caller_key_error = (res.status == 401 or res.status == 403)
+      and api_key_source ~= "config"
+    if not caller_key_error then
+      circuit_record_failure(conf)
+    end
     -- Surface the inspection API's response body (truncated/sanitized): for a
     -- 400 this carries the validation error explaining why the payload was
     -- rejected, which is essential for diagnosing misconfiguration.
@@ -719,6 +786,7 @@ local function call_defense(conf, body, phase)
       "AI defense ", phase, " inspection returned non-2xx",
       " status=", res.status,
       " elapsed_ms=", elapsed_ms,
+      caller_key_error and " breaker=not_counted reason=caller_key" or "",
       " response_body=", sanitize_header_value(res.body)
     )
     return nil, "AI defense returned HTTP " .. tostring(res.status)
@@ -2166,6 +2234,9 @@ AiDefenseGuard._internal = {
   redaction_from_body = redaction_from_body,
   structured_content_tracked = structured_content_tracked,
   normalize_content_tracked = normalize_content_tracked,
+  -- The redaction module this handler uses (inlined in the generated DCG
+  -- handler), so tests can inject faults into it in both forms.
+  redaction = redaction,
 }
 
 return AiDefenseGuard

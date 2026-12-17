@@ -257,7 +257,12 @@ earlier turns out.
   `false` to fail open (forward uninspected, with skip headers).
 - **Retries** — `max_retries` retries transport-level callout failures (not HTTP status codes).
 - **Circuit breaker** — after `circuit_breaker_failures` consecutive failures the plugin stops
-  calling AI Defense for `circuit_breaker_cooldown_seconds` and applies the fail mode directly.
+  calling AI Defense for `circuit_breaker_cooldown_seconds` and applies the fail mode directly. A
+  401/403 caused by a caller-supplied key (`defense_api_key_source_header`), or by a missing key, is
+  the caller's problem and doesn't count, so one client can't open the breaker for everyone; a
+  401/403 with the configured `defense_api_key` still counts. State is shared across workers through
+  `shared_dict`; without it (dict not declared, or on Dedicated Cloud Gateways) each worker keeps its
+  own.
 - **Metrics** — when `metrics` is enabled, `kong_ai_defense_*` counters/histograms are published on
   Kong's bundled Prometheus exporter (`/metrics`).
 
@@ -292,7 +297,7 @@ earlier turns out.
 | `circuit_breaker_failures` | No | `5` | Consecutive failures before opening, 1–1000. |
 | `circuit_breaker_cooldown_seconds` | No | `30` | Open duration, 1–3600. |
 | `metrics` | No | `true` | Publish `kong_ai_defense_*` via the bundled Prometheus plugin. |
-| `shared_dict` | No | `ai_defense` | `lua_shared_dict` for cross-worker breaker/metrics state. |
+| `shared_dict` | No | `ai_defense` | `lua_shared_dict` for cross-worker circuit-breaker state. If it isn't declared (or on Dedicated Cloud Gateways), the breaker is per worker and Kong logs a warning once per worker. |
 | `mcp_bypass_control_methods` | No | `true` | Skip inspection for MCP control messages. |
 | `mcp_control_methods` | No | (handshake list) | MCP methods treated as control messages. |
 | `propagate_request_id` | No | `true` | Send the Kong request id to AI Defense and reflect it to the client. |
@@ -419,7 +424,7 @@ immutable). Use the **volume mount** for local development.
 - A Cisco AI Defense inspection endpoint (`https://`) and API key.
 - Network egress from Kong to the AI Defense endpoint.
 - If you configure an Nginx `client_max_body_size` cap, keep it at least as high as the plugin's `max_body_bytes` limit.
-- An `lua_shared_dict` named `ai_defense` for cross-worker circuit-breaker / metrics state
+- An `lua_shared_dict` named `ai_defense` for cross-worker circuit-breaker state
   (`KONG_NGINX_HTTP_LUA_SHARED_DICT="ai_defense 16m"`).
 
 Copy the plugin folder `plugins/ai-defense-intercept/` (`handler.lua`, `schema.lua`, `redaction.lua`).
@@ -572,24 +577,51 @@ You should see `handler.lua`, `schema.lua` and `redaction.lua`.
 
 Dedicated Cloud Gateway data planes are operated by Kong, so customers cannot install custom files
 or build their own data-plane image. Instead, the plugin's schema and handler are uploaded to the
-Konnect control plane. Konnect then distributes the plugin to all managed data planes associated
-with that control plane.
+Konnect control plane as a **custom plugin**, and Konnect streams it to every data plane of that
+control plane.
 
+Custom plugins have tighter rules than plugins installed on disk:
+
+- One `handler.lua` and one `schema.lua`, nothing else: no additional Lua modules, DAOs,
+  migrations or custom Admin APIs.
+- Kong documents a 100 KB upload limit for plugin files.
+- No `init_worker` handler, no timers, no filesystem access.
+- The handler runs in Kong's Lua sandbox (`untrusted_lua`), which allows only listed modules and
+  APIs. Custom validation belongs in `handler.lua`, not in custom schema validation.
+- A Konnect personal or system access token is needed to upload.
+
+The plugin source has three files (`handler.lua`, `schema.lua`, `redaction.lua`) and is larger than
+100 KB, so it can't be uploaded as is. Upload the **generated two-file build** instead.
+
+#### Files to upload
+
+`scripts/build_dcg.sh` turns the source into `dist/dcg/handler.lua` (with `redaction.lua` inlined)
+and `dist/dcg/schema.lua`: comments, blank lines and indentation are removed, and the build proves
+the compiled code is unchanged. This repository commits the result under `dist/dcg/`, so you can
+upload those two files directly; CI checks they match the source. To rebuild after changing the
+plugin (Docker required), and commit the result:
+
+```sh
+scripts/build_dcg.sh          # writes dist/dcg/ and prints the sizes
 ```
-POST /v2/control-planes/{controlPlaneId}/core-entities/custom-plugins
-```
 
-The request contains:
+The build fails if either file, or the JSON upload body, would exceed 100,000 bytes, or if the code
+uses anything Kong's `lax` sandbox doesn't allow.
 
-```json
-{
-  "name": "plugin-name",
-  "handler": "<contents of handler.lua>",
-  "schema": "<contents of schema.lua>"
-}
-```
+#### Requirements
 
-Example:
+- **`KONG_UNTRUSTED_LUA=lax`** on the Dedicated Cloud Gateway. The default, `strict`, allows no
+  network modules, so the plugin can't call AI Defense at all. `lax` applies to **every** custom
+  plugin on that gateway, not only this one. Without it the plugin still loads, every inspection
+  fails (so `fail_closed` decides), and Kong logs once per worker:
+  `cannot load resty.http (...); on Konnect Dedicated Cloud Gateways set KONG_UNTRUSTED_LUA=lax`.
+- Kong Gateway 3.9.2 or later (Kong then reads large request bodies itself; the sandbox has no file
+  access).
+- The AI Defense key comes from the caller: Dedicated Cloud Gateways only accept environment
+  variables prefixed with `KONG_` or `OTEL_`, so use `defense_api_key_source_header` (below). The
+  plugin removes that header before proxying to the LLM.
+
+#### Upload
 
 ```sh
 export KONNECT_TOKEN="your-konnect-personal-or-system-access-token"
@@ -600,28 +632,44 @@ curl -X POST \
   -H "Authorization: Bearer ${KONNECT_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "$(jq -n \
-        --arg name "ai-defense-intercept" \
-        --rawfile handler handler.lua \
-        --rawfile schema schema.lua \
-        '{name: $name, handler: $handler, schema: $schema}')"
+        --rawfile handler dist/dcg/handler.lua \
+        --rawfile schema dist/dcg/schema.lua \
+        '{name: "ai-defense-intercept", handler: $handler, schema: $schema}')"
 ```
 
-Streaming-plugin requirements and limitations:
+The Konnect UI and decK (`custom_plugins` entries with `name`, `handler` and `schema`) work too.
 
-- The plugin must be written in Lua.
-- Each plugin must have a unique name.
-- Each plugin consists of one `handler.lua` and one `schema.lua`.
-- All plugin logic must be self-contained in those files.
-- DAOs, migrations, custom Admin APIs, additional Lua modules and external shared libraries are unsupported.
-- The plugin cannot execute an `init_worker` handler or create timers.
-- The plugin cannot read from or write to the Gateway filesystem.
-- Kong documents a 100 KB upload limit for plugin files.
-- Custom validation must be performed in `handler.lua`, rather than through custom schema validation.
-- A Konnect personal or system access token is required.
+#### Configure
 
-Multiple custom plugins can be uploaded; the handler/schema restriction applies independently to
-each plugin. The `ai-defense-intercept` plugin meets these constraints — a single `handler.lua` and
-`schema.lua`, no external modules, no `init_worker` or timers, and no filesystem access.
+Enable the plugin on a service or route as in [Enable Cisco AI Defense Intercept](#enable-cisco-ai-defense-intercept),
+with these settings:
+
+```yaml
+config:
+  defense_api_key_source_header: X-Cisco-AI-Defense-API-Key   # callers send the AI Defense key
+  fail_closed: true
+  metrics: false            # the sandbox has no Prometheus exporter
+```
+
+Not available on Dedicated Cloud Gateways:
+
+- **Cross-worker circuit breaker.** The sandbox has no `ngx.shared`, so `shared_dict` has no effect:
+  each worker keeps its own breaker state (Kong logs this once per worker).
+- **Plugin Prometheus metrics.** Decisions are still in the `x-ai-defense-*` headers and the logs.
+
+#### Upgrades
+
+Kong refuses to change a custom plugin's `schema` (or `name`) while plugin instances use it; the
+`handler` can be updated in place. The generated `schema.lua` changes only when the schema code
+changes (comments are stripped and it carries no version). When it does change, remove the plugin
+from your services and routes, update the custom plugin, and add the plugin back.
+
+The generated `handler.lua` starts with
+`-- Generated by scripts/build_dcg.sh from ai-defense-intercept <version>`; stack traces from a
+Dedicated Cloud Gateway refer to its line numbers.
+
+This build was tested with Kong 3.14's custom-plugin loader locally, not on a
+Dedicated Cloud Gateway.
 
 ## Enable Cisco AI Defense Intercept
 
@@ -753,6 +801,7 @@ verdicts that were blocked because the masks could not be applied; `reason` is a
 - Inspection callouts are synchronous, bounded by `timeout` (default 10s).
 - `block_status` applies to both blocks and fail-closed errors; callers differentiate via `decision` / `code`.
 - The response phase cannot change the HTTP status once response headers have been sent by the upstream in non-buffered paths.
+- On Kong Konnect Dedicated Cloud Gateways the plugin needs `KONG_UNTRUSTED_LUA=lax`, and runs without a cross-worker circuit breaker or plugin metrics; see [Kong Dedicated Cloud Enterprise Gateway](#kong-dedicated-cloud-enterprise-gateway).
 
 ## Security considerations
 
@@ -766,6 +815,8 @@ verdicts that were blocked because the masks could not be applied; `reason` is a
 | Symptom | Check |
 | --- | --- |
 | Plugin not loading | `docker exec <kong> ls /usr/local/share/lua/5.1/kong/plugins/ai-defense-intercept/`; confirm `KONG_PLUGINS` includes `ai-defense-intercept`. |
+| Dedicated Cloud Gateway: every request fails closed, log says `cannot load resty.http` | Set `KONG_UNTRUSTED_LUA=lax` on the gateway. |
+| Dedicated Cloud Gateway: updating the custom plugin is refused | The `schema` changed while plugin instances use it; remove the plugin from services/routes, update, re-add. |
 | Everything returns the block envelope | Inspection is failing and `fail_closed=true`. Check logs for the AI Defense response body (now logged on non-2xx) and verify `defense_url` / key. |
 | PII/violations not blocked | Confirm the content reaches the inspected payload (esp. MCP, where only the prompt string is scanned), and that the AI Defense **policy** for your tenant enforces (blocks) the ruleset rather than monitors it. |
 | MCP response inspection 400 (`requires method and params`) | Ensure `response_payload_mode: mcp_jsonrpc` (the plugin merges request `method`/`params` into the response payload). |
